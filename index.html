@@ -85,9 +85,9 @@
       border-radius: 999px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px;
     }
     .badge-high { background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.3); }
-    .badge-med { background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.3); }
-    .badge-low { background: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3); }
-    .badge-tag { background: rgba(59, 130, 246, 0.15); color: #60a5fa; border: 1px solid rgba(59, 130, 246, 0.3); }
+    .badge-med, .badge-medium { background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.3); }
+    .badge-low, .badge-milestone { background: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3); }
+    .badge-tag, .badge-update { background: rgba(59, 130, 246, 0.15); color: #60a5fa; border: 1px solid rgba(59, 130, 246, 0.3); }
     .badge-urgent { background: rgba(236, 72, 153, 0.18); color: #f472b6; border: 1px solid rgba(236, 72, 153, 0.35); }
 
     .btn {
@@ -180,7 +180,7 @@
     }
     .nav-item:hover { color: var(--text); background: var(--bg-surface-2); }
     .nav-item.active {
-      color: #fff;
+      color: var(--text);
       background: linear-gradient(90deg, rgba(0, 210, 255, 0.18), rgba(0, 210, 255, 0.04));
       border-left: 3px solid var(--accent);
       font-weight: 700;
@@ -697,6 +697,8 @@ let appState = {
 let dbref = null;
 let cloudSyncStatus = 'Checking...';
 let lastSyncedSnapshot = '';
+let lastCloudState = null;
+let initialSyncPromise = null;
 
 const SHARED_KEYS = [
   'roster', 'projects', 'tasks', 'tracksheets', 'channels',
@@ -708,6 +710,26 @@ function getSharedPayload() {
   const payload = {};
   SHARED_KEYS.forEach(k => { payload[k] = appState[k]; });
   return payload;
+}
+
+function clonePayload(obj) {
+  return JSON.parse(JSON.stringify(obj));
+}
+
+function computeDeltaOps(prev, curr) {
+  const ops = {};
+  SHARED_KEYS.forEach(k => {
+    const prevArr = Array.isArray(prev && prev[k]) ? prev[k] : [];
+    const currArr = Array.isArray(curr && curr[k]) ? curr[k] : [];
+    const prevMap = new Map(prevArr.filter(Boolean).map(x => [x.id, JSON.stringify(x)]));
+    const currIds = new Set(currArr.filter(Boolean).map(x => x.id));
+    const upserts = currArr.filter(x => x && x.id && prevMap.get(x.id) !== JSON.stringify(x));
+    const deletes = prevArr.filter(x => x && x.id && !currIds.has(x.id)).map(x => x.id);
+    if (upserts.length > 0 || deletes.length > 0) {
+      ops[k] = { upserts, deletes };
+    }
+  });
+  return ops;
 }
 
 function saveLocalPrefs() {
@@ -739,29 +761,53 @@ function loadLocalState() {
       if (p.theme) appState.theme = p.theme;
     } catch (e) {}
   }
-  lastSyncedSnapshot = JSON.stringify(getSharedPayload());
+  const snap = getSharedPayload();
+  lastCloudState = clonePayload(snap);
+  lastSyncedSnapshot = JSON.stringify(snap);
 }
 
 let cloudSyncDebounce = null;
-function syncToCloud() {
+function syncToCloud(forceFull = false) {
   if (cloudSyncDebounce) clearTimeout(cloudSyncDebounce);
   cloudSyncDebounce = setTimeout(async () => {
     try {
-      const payload = getSharedPayload();
-      lastSyncedSnapshot = JSON.stringify(payload);
+      if (initialSyncPromise) await initialSyncPromise;
+      const current = getSharedPayload();
+      let reqBody;
+      if (forceFull || !lastCloudState) {
+        reqBody = { fullState: current };
+      } else {
+        const ops = computeDeltaOps(lastCloudState, current);
+        if (Object.keys(ops).length === 0) return;
+        reqBody = { ops };
+      }
+      lastCloudState = clonePayload(current);
+      lastSyncedSnapshot = JSON.stringify(current);
+
       const res = await fetch('/api/state', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(reqBody)
       });
       if (res.ok) {
         const json = await res.json();
-        cloudSyncStatus = json.message || 'Connected to Cloud';
+        cloudSyncStatus = json.message || '🟢 Live synced with MongoDB Atlas';
+        if (json.data && json.data.roster) {
+          const merged = {};
+          SHARED_KEYS.forEach(k => {
+            if (json.data[k] !== undefined) merged[k] = json.data[k];
+          });
+          Object.assign(appState, merged);
+          lastCloudState = clonePayload(getSharedPayload());
+          lastSyncedSnapshot = JSON.stringify(lastCloudState);
+          localStorage.setItem('brahman_master_v2', lastSyncedSnapshot);
+          if (!isUserInteracting()) renderView();
+        }
       }
     } catch (e) {
       cloudSyncStatus = 'Offline mode (LocalStorage active)';
     }
-  }, 300);
+  }, 250);
 }
 
 function isUserInteracting() {
@@ -771,7 +817,7 @@ function isUserInteracting() {
   return modalOpen || typing;
 }
 
-async function syncFromCloud() {
+async function syncFromCloud(isInitial = false) {
   try {
     const res = await fetch('/api/state');
     if (res.ok) {
@@ -784,16 +830,36 @@ async function syncFromCloud() {
         const incomingSnapshot = JSON.stringify(incoming);
         cloudSyncStatus = json.source === 'mongodb' ? '🟢 Live synced with MongoDB Atlas' : '🟡 Memory sync (No MongoDB URI)';
 
-        if (incomingSnapshot !== lastSyncedSnapshot) {
+        if (incomingSnapshot !== lastSyncedSnapshot || isInitial) {
           Object.assign(appState, incoming);
-          lastSyncedSnapshot = incomingSnapshot;
-          localStorage.setItem('brahman_master_v2', JSON.stringify(getSharedPayload()));
+          lastCloudState = clonePayload(getSharedPayload());
+          lastSyncedSnapshot = JSON.stringify(lastCloudState);
+          localStorage.setItem('brahman_master_v2', lastSyncedSnapshot);
           if (!isUserInteracting()) {
             renderView();
           }
         }
+      } else if (json.source === 'mongodb' && !json.initialized) {
+        // First time anyone connects to this fresh MongoDB Atlas database: seed defaults!
+        const seedRes = await fetch('/api/state', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ seedState: getSharedPayload() })
+        });
+        if (seedRes.ok) {
+          const seedJson = await seedRes.json();
+          if (seedJson.data && seedJson.data.roster) {
+            SHARED_KEYS.forEach(k => {
+              if (seedJson.data[k] !== undefined) appState[k] = seedJson.data[k];
+            });
+          }
+          lastCloudState = clonePayload(getSharedPayload());
+          lastSyncedSnapshot = JSON.stringify(lastCloudState);
+          cloudSyncStatus = '🟢 Live synced with MongoDB Atlas';
+          if (!isUserInteracting()) renderView();
+        }
       } else {
-        cloudSyncStatus = json.source === 'mongodb' ? '🟢 MongoDB Atlas Connected (Initialized)' : '🟡 Ready';
+        cloudSyncStatus = json.source === 'mongodb' ? '🟢 Live synced with MongoDB Atlas' : '🟡 Ready';
       }
     }
   } catch (e) {
@@ -801,10 +867,10 @@ async function syncFromCloud() {
   }
 }
 
-function saveLocalState() {
+function saveLocalState(forceFull = false) {
   saveLocalPrefs();
   localStorage.setItem('brahman_master_v2', JSON.stringify(getSharedPayload()));
-  syncToCloud();
+  syncToCloud(forceFull);
   if (dbref) {
     ['tasks', 'tracksheets', 'messages', 'meetings', 'announcements', 'projects'].forEach(k => {
       dbref.ref('brahman/' + k).set(appState[k]);
@@ -1115,14 +1181,14 @@ function viewTrackSheet() {
       <!-- Filter / Switch TrackSheets -->
       <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
         <div style="display:flex; gap:8px;">
-          <button class="btn btn-sm active" id="tabMyTrack" onclick="filterTrackSheets('my')">My TrackSheets</button>
-          <button class="btn btn-sm" id="tabAllTrack" onclick="filterTrackSheets('all')">All Team TrackSheets</button>
+          <button class="btn btn-sm ${getEffectiveTrackFilter(mySheets) === 'my' ? 'btn-primary' : ''}" id="tabMyTrack" onclick="filterTrackSheets('my')">My TrackSheets (${mySheets.length})</button>
+          <button class="btn btn-sm ${getEffectiveTrackFilter(mySheets) === 'all' ? 'btn-primary' : ''}" id="tabAllTrack" onclick="filterTrackSheets('all')">All Team TrackSheets (${allSheets.length})</button>
         </div>
       </div>
 
       <!-- TrackSheet Container -->
       <div id="tracksheetsContainer" style="display:flex; flex-direction:column; gap:20px;">
-        ${renderTrackSheetCards(mySheets.length > 0 ? mySheets : allSheets)}
+        ${renderTrackSheetCards(getEffectiveTrackFilter(mySheets) === 'my' ? mySheets : allSheets)}
       </div>
     </div>
   `;
@@ -1205,6 +1271,7 @@ function renderTrackSheetCards(sheets) {
               <div style="display:flex; gap:6px; align-items:center;">
                 ${isHostOrTeacher() ? `<button class="btn btn-sm ${s.mentorApproved ? 'btn-success' : ''}" onclick="toggleMentorVerify('${ts.id}', '${s.id}')" title="Mentor Sign-off">${s.mentorApproved ? '✓ Verified' : 'Verify'}</button>` : ''}
                 <button class="btn btn-sm" onclick="promptEditStepNote('${ts.id}', '${s.id}')" title="Add note/update">✏️</button>
+                ${(ts.ownerId === appState.currentUser || isHostOrTeacher()) ? `<button class="btn btn-sm btn-danger" onclick="deleteTrackStep('${ts.id}', '${s.id}')" title="Delete step">✕</button>` : ''}
               </div>
             </div>
           `).join('')}
@@ -1214,17 +1281,29 @@ function renderTrackSheetCards(sheets) {
   }).join('');
 }
 
+let activeTrackFilter = null;
+function getEffectiveTrackFilter(mySheets) {
+  if (activeTrackFilter) return activeTrackFilter;
+  if (isHostOrTeacher()) return 'all';
+  return mySheets.length > 0 ? 'my' : 'all';
+}
+
 function filterTrackSheets(mode) {
-  const container = document.getElementById('tracksheetsContainer');
-  const myBtn = document.getElementById('tabMyTrack');
-  const allBtn = document.getElementById('tabAllTrack');
-  if (mode === 'my') {
-    myBtn.classList.add('active'); allBtn.classList.remove('active');
-    const my = appState.tracksheets.filter(s => s.ownerId === appState.currentUser);
-    container.innerHTML = renderTrackSheetCards(my);
-  } else {
-    allBtn.classList.add('active'); myBtn.classList.remove('active');
-    container.innerHTML = renderTrackSheetCards(appState.tracksheets);
+  activeTrackFilter = mode;
+  renderView();
+}
+
+function deleteTrackStep(sheetId, stepId) {
+  const sheet = appState.tracksheets.find(s => s.id === sheetId);
+  if (!sheet) return;
+  if (sheet.steps.length <= 1) {
+    alert('A TrackSheet must have at least one step. Add another step first or delete the entire TrackSheet.');
+    return;
+  }
+  if (confirm('Remove this micro-step from the TrackSheet?')) {
+    sheet.steps = sheet.steps.filter(st => st.id !== stepId);
+    saveLocalState();
+    renderView();
   }
 }
 
@@ -1268,6 +1347,11 @@ function toggleMentorVerify(sheetId, stepId) {
   if (step.mentorApproved) {
     const note = prompt('Optional mentor feedback/remark (leave blank to just verify):', step.mentorNote || '');
     if (note !== null) step.mentorNote = note.trim();
+    pushNotification(
+      '✅ Step Verified by ' + me().name,
+      `"${step.title}" in ${sheet.title} was verified${step.mentorNote ? ': ' + step.mentorNote : '.'}`,
+      sheet.ownerId
+    );
   }
   saveLocalState();
   renderView();
@@ -1319,7 +1403,10 @@ function viewTasks() {
                     <div class="task-card">
                       <div style="display:flex; justify-content:space-between; align-items:center;">
                         <span class="badge badge-${t.priority.toLowerCase()}">${t.priority}</span>
-                        <small style="color:var(--text-dim); font-size:10px;">${t.due || 'No Due Date'}</small>
+                        <div style="display:flex; align-items:center; gap:6px;">
+                          <small style="color:var(--text-dim); font-size:10px;">${t.due || 'No Due Date'}</small>
+                          ${(t.createdBy === appState.currentUser || t.assignee === appState.currentUser || isHostOrTeacher()) ? `<button class="btn btn-sm btn-danger" style="padding:2px 6px; font-size:10px;" onclick="deleteTask('${t.id}')" title="Delete Task">✕</button>` : ''}
+                        </div>
                       </div>
 
                       <div style="font-weight:700; font-size:14px;">${safe(t.title)}</div>
@@ -1393,6 +1480,14 @@ function changeTaskStatus(taskId, newStatus) {
   renderView();
 }
 
+function deleteTask(taskId) {
+  if (confirm('Delete this task permanently?')) {
+    appState.tasks = appState.tasks.filter(t => t.id !== taskId);
+    saveLocalState();
+    renderView();
+  }
+}
+
 /* ==========================================================================
    VIEW 4: PROJECTS
    ========================================================================== */
@@ -1436,7 +1531,10 @@ function viewProjects() {
 
               <div style="display:flex; justify-content:space-between; align-items:center;">
                 <button class="btn btn-sm" onclick="navigate('tracksheet')">View TrackSheet</button>
-                <button class="btn btn-sm" onclick="navigate('tasks')">Tasks (${pTasks.length})</button>
+                <div style="display:flex; gap:6px;">
+                  <button class="btn btn-sm" onclick="navigate('tasks')">Tasks (${pTasks.length})</button>
+                  ${isHostOrTeacher() ? `<button class="btn btn-sm btn-danger" onclick="deleteProject('${p.id}')" title="Delete Project">✕</button>` : ''}
+                </div>
               </div>
             </div>
           `;
@@ -1444,6 +1542,18 @@ function viewProjects() {
       </div>
     </div>
   `;
+}
+
+function deleteProject(projId) {
+  if (appState.projects.length <= 1) {
+    alert('Keep at least one active project in the workspace.');
+    return;
+  }
+  if (confirm('Delete this project?')) {
+    appState.projects = appState.projects.filter(p => p.id !== projId);
+    saveLocalState();
+    renderView();
+  }
 }
 
 /* ==========================================================================
@@ -1830,7 +1940,10 @@ function viewAnnouncements() {
                   <span style="font-size:16px; font-weight:800;">${safe(a.title)}</span>
                   <span class="badge badge-${a.priority.toLowerCase()}">${a.priority}</span>
                 </div>
-                <small style="color:var(--text-dim);">${new Date(a.ts).toLocaleString()}</small>
+                <div style="display:flex; align-items:center; gap:8px;">
+                  <small style="color:var(--text-dim);">${new Date(a.ts).toLocaleString()}</small>
+                  ${isHostOrTeacher() ? `<button class="btn btn-sm btn-danger" onclick="deleteAnnouncement('${a.id}')" title="Delete Announcement">✕</button>` : ''}
+                </div>
               </div>
               <p style="color:var(--text-muted); font-size:13px; line-height:1.5;">${safe(a.body)}</p>
               <div style="margin-top:10px; font-size:11px; color:var(--text-dim);">Posted by: <b>${author.name}</b> (${author.role})</div>
@@ -1840,6 +1953,14 @@ function viewAnnouncements() {
       </div>
     </div>
   `;
+}
+
+function deleteAnnouncement(annId) {
+  if (confirm('Delete this announcement?')) {
+    appState.announcements = appState.announcements.filter(a => a.id !== annId);
+    saveLocalState();
+    renderView();
+  }
 }
 
 /* ==========================================================================
@@ -2117,8 +2238,10 @@ function importDataJSON(e) {
     try {
       const parsed = JSON.parse(evt.target.result);
       if (parsed.roster && parsed.tasks) {
-        appState = parsed;
-        saveLocalState();
+        SHARED_KEYS.forEach(k => {
+          if (parsed[k] !== undefined) appState[k] = parsed[k];
+        });
+        saveLocalState(true);
         alert('Workspace restored successfully!');
         renderView();
       } else {
@@ -2381,6 +2504,9 @@ function handleCreateTask(e) {
   };
 
   appState.tasks.unshift(newTask);
+  if (assignee !== appState.currentUser) {
+    pushNotification('📋 New Task Assigned', `${me().name} assigned "${title}" to you${due ? ' (Due ' + due + ')' : ''}.`, assignee);
+  }
   saveLocalState();
   closeModal();
   renderView();
@@ -2486,6 +2612,7 @@ function handleCreateAnnouncement(e) {
   };
 
   appState.announcements.unshift(ann);
+  pushNotification(`📢 ${priority}: ${title}`, body.slice(0, 100), 'all');
   saveLocalState();
   closeModal();
   renderView();
@@ -2719,6 +2846,26 @@ function handleAddMember(e) {
 }
 
 // Notifications drawer
+function pushNotification(title, body, forUser = 'all') {
+  appState.notifications = appState.notifications || [];
+  appState.notifications.unshift({
+    id: 'notif-' + Date.now() + '-' + Math.random().toString(16).slice(2, 6),
+    title,
+    body,
+    ts: Date.now(),
+    forUser,
+    dismissedBy: []
+  });
+}
+
+function getVisibleNotifications() {
+  return (appState.notifications || []).filter(n => {
+    const dismissed = Array.isArray(n.dismissedBy) && n.dismissedBy.includes(appState.currentUser);
+    if (dismissed) return false;
+    return !n.forUser || n.forUser === 'all' || n.forUser === appState.currentUser;
+  });
+}
+
 function toggleNotifications() {
   const d = document.getElementById('notifDrawer');
   d.style.display = d.style.display === 'none' ? 'block' : 'none';
@@ -2726,11 +2873,12 @@ function toggleNotifications() {
 }
 function renderNotificationsList() {
   const list = document.getElementById('notifList');
-  if (appState.notifications.length === 0) {
-    list.innerHTML = '<div style="color:var(--text-dim); font-size:12px;">No notifications.</div>';
+  const visible = getVisibleNotifications();
+  if (visible.length === 0) {
+    list.innerHTML = '<div style="color:var(--text-dim); font-size:12px;">No notifications for you right now.</div>';
     return;
   }
-  list.innerHTML = appState.notifications.map(n => `
+  list.innerHTML = visible.map(n => `
     <div style="background:var(--bg-surface-2); padding:10px; border-radius:6px; font-size:12px;">
       <b>${safe(n.title)}</b>
       <p style="color:var(--text-muted); margin:2px 0;">${safe(n.body)}</p>
@@ -2739,14 +2887,21 @@ function renderNotificationsList() {
   `).join('');
 }
 function clearNotifications() {
-  appState.notifications = [];
+  (appState.notifications || []).forEach(n => {
+    if (!n.forUser || n.forUser === 'all' || n.forUser === appState.currentUser) {
+      n.dismissedBy = Array.isArray(n.dismissedBy) ? n.dismissedBy : [];
+      if (!n.dismissedBy.includes(appState.currentUser)) {
+        n.dismissedBy.push(appState.currentUser);
+      }
+    }
+  });
   saveLocalState();
   renderNotificationsList();
   updateNotifBadge();
 }
 function updateNotifBadge() {
   const b = document.getElementById('notifBadge');
-  if (b) b.textContent = appState.notifications.length;
+  if (b) b.textContent = getVisibleNotifications().length;
 }
 
 function toggleSidebar() {
@@ -2761,9 +2916,11 @@ async function boot() {
   document.documentElement.setAttribute('data-theme', appState.theme.mode || 'dark');
   initFirebaseFromStorage();
   renderView();
-  await syncFromCloud();
+  initialSyncPromise = syncFromCloud(true);
+  await initialSyncPromise;
+  initialSyncPromise = null;
   // Poll for live team changes every 5 seconds if running on Vercel/Render/Server
-  setInterval(syncFromCloud, 5000);
+  setInterval(() => syncFromCloud(false), 5000);
 }
 
 boot();
