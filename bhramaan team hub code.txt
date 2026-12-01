@@ -433,14 +433,16 @@
     .input-field:focus { border-color: var(--accent); }
 
     /* Responsive */
+    #mobileMenuBtn { display: none; }
     @media (max-width: 980px) {
       .kanban-grid { grid-template-columns: 1fr 1fr; }
       .chat-layout { grid-template-columns: 1fr; }
       .chat-sidebar { display: none; }
     }
     @media (max-width: 768px) {
+      #mobileMenuBtn { display: inline-flex; }
       .sidebar { display: none; position: fixed; inset: 0 auto 0 0; }
-      .sidebar.open { display: flex; }
+      .sidebar.open { display: flex; box-shadow: 10px 0 40px rgba(0, 0, 0, 0.7); }
       .kanban-grid { grid-template-columns: 1fr; }
     }
   </style>
@@ -489,7 +491,7 @@
     <!-- Topbar -->
     <header class="topbar">
       <div class="topbar-left">
-        <button class="btn btn-sm" onclick="toggleSidebar()" style="display:none;" id="mobileMenuBtn">☰</button>
+        <button class="btn btn-sm" onclick="toggleSidebar()" id="mobileMenuBtn">☰</button>
         <div class="page-title" id="pageHeading">Dashboard</div>
       </div>
 
@@ -694,17 +696,50 @@ let appState = {
    ========================================================================== */
 let dbref = null;
 let cloudSyncStatus = 'Checking...';
+let lastSyncedSnapshot = '';
+
+const SHARED_KEYS = [
+  'roster', 'projects', 'tasks', 'tracksheets', 'channels',
+  'messages', 'directMessages', 'meetings', 'announcements',
+  'files', 'notes', 'notifications'
+];
+
+function getSharedPayload() {
+  const payload = {};
+  SHARED_KEYS.forEach(k => { payload[k] = appState[k]; });
+  return payload;
+}
+
+function saveLocalPrefs() {
+  localStorage.setItem('brahman_local_prefs', JSON.stringify({
+    currentUser: appState.currentUser,
+    activeTab: appState.activeTab,
+    theme: appState.theme
+  }));
+}
 
 function loadLocalState() {
   const saved = localStorage.getItem('brahman_master_v2');
   if (saved) {
     try {
       const parsed = JSON.parse(saved);
-      appState = Object.assign(appState, parsed);
+      SHARED_KEYS.forEach(k => {
+        if (parsed[k] !== undefined) appState[k] = parsed[k];
+      });
     } catch (e) {
       console.warn('Could not parse local state, starting with defaults');
     }
   }
+  const prefs = localStorage.getItem('brahman_local_prefs');
+  if (prefs) {
+    try {
+      const p = JSON.parse(prefs);
+      if (p.currentUser) appState.currentUser = p.currentUser;
+      if (p.activeTab) appState.activeTab = p.activeTab;
+      if (p.theme) appState.theme = p.theme;
+    } catch (e) {}
+  }
+  lastSyncedSnapshot = JSON.stringify(getSharedPayload());
 }
 
 let cloudSyncDebounce = null;
@@ -712,10 +747,12 @@ function syncToCloud() {
   if (cloudSyncDebounce) clearTimeout(cloudSyncDebounce);
   cloudSyncDebounce = setTimeout(async () => {
     try {
+      const payload = getSharedPayload();
+      lastSyncedSnapshot = JSON.stringify(payload);
       const res = await fetch('/api/state', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(appState)
+        body: JSON.stringify(payload)
       });
       if (res.ok) {
         const json = await res.json();
@@ -727,16 +764,34 @@ function syncToCloud() {
   }, 300);
 }
 
+function isUserInteracting() {
+  const modalOpen = document.getElementById('modalBackdrop')?.classList.contains('active');
+  const activeEl = document.activeElement;
+  const typing = activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'SELECT');
+  return modalOpen || typing;
+}
+
 async function syncFromCloud() {
   try {
     const res = await fetch('/api/state');
     if (res.ok) {
       const json = await res.json();
       if (json.data && json.data.roster) {
-        appState = Object.assign(appState, json.data);
-        localStorage.setItem('brahman_master_v2', JSON.stringify(appState));
+        const incoming = {};
+        SHARED_KEYS.forEach(k => {
+          if (json.data[k] !== undefined) incoming[k] = json.data[k];
+        });
+        const incomingSnapshot = JSON.stringify(incoming);
         cloudSyncStatus = json.source === 'mongodb' ? '🟢 Live synced with MongoDB Atlas' : '🟡 Memory sync (No MongoDB URI)';
-        renderView();
+
+        if (incomingSnapshot !== lastSyncedSnapshot) {
+          Object.assign(appState, incoming);
+          lastSyncedSnapshot = incomingSnapshot;
+          localStorage.setItem('brahman_master_v2', JSON.stringify(getSharedPayload()));
+          if (!isUserInteracting()) {
+            renderView();
+          }
+        }
       } else {
         cloudSyncStatus = json.source === 'mongodb' ? '🟢 MongoDB Atlas Connected (Initialized)' : '🟡 Ready';
       }
@@ -747,7 +802,8 @@ async function syncFromCloud() {
 }
 
 function saveLocalState() {
-  localStorage.setItem('brahman_master_v2', JSON.stringify(appState));
+  saveLocalPrefs();
+  localStorage.setItem('brahman_master_v2', JSON.stringify(getSharedPayload()));
   syncToCloud();
   if (dbref) {
     ['tasks', 'tracksheets', 'messages', 'meetings', 'announcements', 'projects'].forEach(k => {
@@ -803,6 +859,8 @@ function safe(s) {
    ========================================================================== */
 function navigate(tab) {
   appState.activeTab = tab;
+  saveLocalPrefs();
+  document.getElementById('sidebar')?.classList.remove('open');
   document.querySelectorAll('.nav-item').forEach(btn => {
     btn.classList.toggle('active', btn.getAttribute('onclick')?.includes(tab));
   });
@@ -1134,15 +1192,18 @@ function renderTrackSheetCards(sheets) {
                     <span class="badge ${s.covered ? 'badge-low' : 'badge-med'}" style="font-size:10px;">
                       ${s.covered ? 'Covered' : 'To Be Covered'}
                     </span>
+                    ${s.mentorApproved ? `<span class="badge badge-tag" style="font-size:10px;">✅ Mentor Verified</span>` : ''}
                   </div>
-                  <div style="display:flex; gap:10px; margin-top:3px; font-size:11px; color:var(--text-muted);">
+                  <div style="display:flex; gap:10px; margin-top:3px; font-size:11px; color:var(--text-muted); flex-wrap:wrap;">
                     <span>📁 ${safe(s.phase || 'General')}</span>
                     ${s.notes ? `<span>💬 <i>${safe(s.notes)}</i></span>` : ''}
+                    ${s.mentorNote ? `<span style="color:var(--accent);">👩‍🏫 <b>Mentor:</b> ${safe(s.mentorNote)}</span>` : ''}
                   </div>
                 </div>
               </div>
 
-              <div>
+              <div style="display:flex; gap:6px; align-items:center;">
+                ${isHostOrTeacher() ? `<button class="btn btn-sm ${s.mentorApproved ? 'btn-success' : ''}" onclick="toggleMentorVerify('${ts.id}', '${s.id}')" title="Mentor Sign-off">${s.mentorApproved ? '✓ Verified' : 'Verify'}</button>` : ''}
                 <button class="btn btn-sm" onclick="promptEditStepNote('${ts.id}', '${s.id}')" title="Add note/update">✏️</button>
               </div>
             </div>
@@ -1194,6 +1255,22 @@ function promptEditStepNote(sheetId, stepId) {
     saveLocalState();
     renderView();
   }
+}
+
+function toggleMentorVerify(sheetId, stepId) {
+  if (!isHostOrTeacher()) return;
+  const sheet = appState.tracksheets.find(s => s.id === sheetId);
+  if (!sheet) return;
+  const step = sheet.steps.find(st => st.id === stepId);
+  if (!step) return;
+
+  step.mentorApproved = !step.mentorApproved;
+  if (step.mentorApproved) {
+    const note = prompt('Optional mentor feedback/remark (leave blank to just verify):', step.mentorNote || '');
+    if (note !== null) step.mentorNote = note.trim();
+  }
+  saveLocalState();
+  renderView();
 }
 
 function deleteTrackSheet(sheetId) {
@@ -1373,10 +1450,22 @@ function viewProjects() {
    VIEW 5: TEAM CHAT (Channels, Reactions, Files)
    ========================================================================== */
 let activeChannel = 'general';
+let activeChatMode = 'channel'; // 'channel' | 'dm'
+let activeDmUserId = null;
+
+function getDmThreadId(u1, u2) {
+  return [u1, u2].sort().join('__');
+}
 
 function viewChat() {
+  const isDm = activeChatMode === 'dm' && activeDmUserId;
   const currentChan = appState.channels.find(c => c.id === activeChannel) || appState.channels[0];
-  const chanMsgs = appState.messages.filter(m => m.channelId === activeChannel);
+  const dmPeer = isDm ? getUser(activeDmUserId) : null;
+  const dmThreadId = isDm ? getDmThreadId(appState.currentUser, activeDmUserId) : null;
+
+  const displayMsgs = isDm
+    ? (appState.directMessages || []).filter(m => m.threadId === dmThreadId)
+    : appState.messages.filter(m => m.channelId === activeChannel);
 
   return `
     <div class="chat-layout">
@@ -1386,7 +1475,7 @@ function viewChat() {
           <div style="font-size:11px; font-weight:700; color:var(--text-dim); text-transform:uppercase; margin-bottom:8px;">Mission Channels</div>
           <div style="display:flex; flex-direction:column; gap:4px;">
             ${appState.channels.map(c => `
-              <button class="btn btn-sm" style="justify-content:flex-start; ${c.id === activeChannel ? 'background:var(--bg-surface-2); border-color:var(--accent); font-weight:700;' : ''}" onclick="switchChannel('${c.id}')">
+              <button class="btn btn-sm" style="justify-content:flex-start; ${!isDm && c.id === activeChannel ? 'background:var(--bg-surface-2); border-color:var(--accent); font-weight:700;' : ''}" onclick="switchChannel('${c.id}')">
                 # ${c.name}
               </button>
             `).join('')}
@@ -1397,7 +1486,7 @@ function viewChat() {
           <div style="font-size:11px; font-weight:700; color:var(--text-dim); text-transform:uppercase; margin-bottom:8px;">Direct Messages</div>
           <div style="display:flex; flex-direction:column; gap:4px;">
             ${appState.roster.filter(u => u.id !== appState.currentUser).map(u => `
-              <button class="btn btn-sm" style="justify-content:flex-start;" onclick="startDM('${u.id}')">
+              <button class="btn btn-sm" style="justify-content:flex-start; ${isDm && activeDmUserId === u.id ? 'background:var(--bg-surface-2); border-color:var(--accent); font-weight:700;' : ''}" onclick="startDM('${u.id}')">
                 <span>${u.avatar}</span> <span>${u.name}</span>
               </button>
             `).join('')}
@@ -1407,16 +1496,27 @@ function viewChat() {
 
       <!-- Chat Main Window -->
       <div class="chat-main">
-        <div style="padding:14px 18px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center;">
+        <div style="padding:14px 18px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
           <div>
-            <b style="font-size:15px;"># ${currentChan.name}</b>
-            <div style="font-size:11px; color:var(--text-muted);">${safe(currentChan.desc)}</div>
+            <b style="font-size:15px;">${isDm ? `${dmPeer.avatar} Private Chat with ${safe(dmPeer.name)}` : `# ${currentChan.name}`}</b>
+            <div style="font-size:11px; color:var(--text-muted);">${isDm ? `${dmPeer.role} · Direct Message` : safe(currentChan.desc)}</div>
           </div>
-          <span class="badge badge-low">Live</span>
+          <div style="display:flex; align-items:center; gap:8px;">
+            <select onchange="handleMobileChatSwitch(this.value)" class="input-field" style="padding:4px 8px; font-size:11px; width:auto;">
+              <optgroup label="Channels">
+                ${appState.channels.map(c => `<option value="ch:${c.id}" ${!isDm && c.id === activeChannel ? 'selected' : ''}># ${c.name}</option>`).join('')}
+              </optgroup>
+              <optgroup label="Direct Messages">
+                ${appState.roster.filter(u => u.id !== appState.currentUser).map(u => `<option value="dm:${u.id}" ${isDm && activeDmUserId === u.id ? 'selected' : ''}>DM: ${u.name}</option>`).join('')}
+              </optgroup>
+            </select>
+            <span class="badge badge-low">Live</span>
+          </div>
         </div>
 
         <div class="chat-messages" id="chatBox">
-          ${chanMsgs.map(m => {
+          ${displayMsgs.length === 0 ? `<div style="color:var(--text-dim); text-align:center; padding:40px 10px; font-size:13px;">No messages here yet. Start the conversation!</div>` :
+            displayMsgs.map(m => {
             const sender = getUser(m.senderId);
             const isMine = m.senderId === appState.currentUser;
             const reactions = m.reactions || {};
@@ -1445,7 +1545,7 @@ function viewChat() {
 
         <!-- Chat Input Form -->
         <form onsubmit="sendChatMessage(event)" style="padding:14px; border-top:1px solid var(--border); display:flex; gap:10px;">
-          <input type="text" id="chatInput" class="input-field" placeholder="Message #${currentChan.name}..." autocomplete="off" required>
+          <input type="text" id="chatInput" class="input-field" placeholder="${isDm ? `Message ${dmPeer.name} privately...` : `Message #${currentChan.name}...`}" autocomplete="off" required>
           <button type="submit" class="btn btn-primary">Send</button>
         </form>
       </div>
@@ -1453,8 +1553,20 @@ function viewChat() {
   `;
 }
 
+function handleMobileChatSwitch(val) {
+  if (val.startsWith('ch:')) switchChannel(val.slice(3));
+  else if (val.startsWith('dm:')) startDM(val.slice(3));
+}
+
 function switchChannel(cId) {
+  activeChatMode = 'channel';
   activeChannel = cId;
+  renderView();
+}
+
+function startDM(userId) {
+  activeChatMode = 'dm';
+  activeDmUserId = userId;
   renderView();
 }
 
@@ -1464,21 +1576,34 @@ function sendChatMessage(e) {
   const text = input.value.trim();
   if (!text) return;
 
-  const msg = {
-    id: 'm-' + Date.now(),
-    channelId: activeChannel,
-    senderId: appState.currentUser,
-    text,
-    ts: Date.now(),
-    reactions: {}
-  };
-  appState.messages.push(msg);
+  if (activeChatMode === 'dm' && activeDmUserId) {
+    appState.directMessages = appState.directMessages || [];
+    appState.directMessages.push({
+      id: 'dm-' + Date.now(),
+      threadId: getDmThreadId(appState.currentUser, activeDmUserId),
+      senderId: appState.currentUser,
+      receiverId: activeDmUserId,
+      text,
+      ts: Date.now(),
+      reactions: {}
+    });
+  } else {
+    appState.messages.push({
+      id: 'm-' + Date.now(),
+      channelId: activeChannel,
+      senderId: appState.currentUser,
+      text,
+      ts: Date.now(),
+      reactions: {}
+    });
+  }
   saveLocalState();
   renderView();
 }
 
 function reactToMessage(msgId, emoji) {
-  const m = appState.messages.find(x => x.id === msgId);
+  const pool = activeChatMode === 'dm' ? (appState.directMessages || []) : appState.messages;
+  const m = pool.find(x => x.id === msgId);
   if (!m) return;
   m.reactions = m.reactions || {};
   m.reactions[emoji] = m.reactions[emoji] || [];
@@ -1631,17 +1756,18 @@ function viewFiles() {
         <div style="display:grid; gap:10px;">
           ${appState.files.map(f => {
             const uploader = getUser(f.uploadedBy);
+            const hasResource = Boolean(f.dataUrl || f.url);
             return `
               <div class="track-step-item">
                 <div style="display:flex; align-items:center; gap:12px;">
-                  <span style="font-size:24px;">📄</span>
+                  <span style="font-size:24px;">${f.url ? '🔗' : '📄'}</span>
                   <div>
                     <div style="font-weight:700; font-size:14px;">${safe(f.name)}</div>
-                    <small style="color:var(--text-dim);">${f.size} · Uploaded by ${uploader.name} on ${f.date} · <span class="badge badge-tag">${safe(f.category)}</span></small>
+                    <small style="color:var(--text-dim);">${safe(f.size)} · Uploaded by ${uploader.name} on ${f.date} · <span class="badge badge-tag">${safe(f.category)}</span></small>
                   </div>
                 </div>
                 <div style="display:flex; gap:8px;">
-                  <button class="btn btn-sm btn-primary" onclick="alert('File download simulation: ${safe(f.name)}')">Download</button>
+                  <button class="btn btn-sm btn-primary" onclick="openOrDownloadFile('${f.id}')">${f.url ? 'Open Link' : (hasResource ? 'Download' : 'Preview Info')}</button>
                   <button class="btn btn-sm btn-danger" onclick="deleteFile('${f.id}')">✕</button>
                 </div>
               </div>
@@ -1651,6 +1777,25 @@ function viewFiles() {
       </div>
     </div>
   `;
+}
+
+function openOrDownloadFile(fileId) {
+  const f = appState.files.find(x => x.id === fileId);
+  if (!f) return;
+  if (f.url) {
+    window.open(f.url, '_blank', 'noopener');
+    return;
+  }
+  if (f.dataUrl) {
+    const a = document.createElement('a');
+    a.href = f.dataUrl;
+    a.download = f.name || 'download';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    return;
+  }
+  alert('Sample file placeholder: "' + f.name + '". Upload a real file or paste a Google Drive link via "+ Upload File".');
 }
 
 function deleteFile(fileId) {
@@ -1897,7 +2042,7 @@ function viewSettings() {
 function setTheme(mode) {
   appState.theme.mode = mode;
   document.documentElement.setAttribute('data-theme', mode);
-  saveLocalState();
+  saveLocalPrefs();
   renderView();
 }
 
@@ -2040,7 +2185,7 @@ function openSwitchUserModal() {
 
 function switchUser(userId) {
   appState.currentUser = userId;
-  saveLocalState();
+  saveLocalPrefs();
   closeModal();
   renderView();
 }
@@ -2404,12 +2549,20 @@ function handleCreateProject(e) {
 function openUploadFileModal() {
   openModal(`
     <div class="modal-header">
-      <h3 style="font-size:18px; font-weight:800;">Upload File to Vault</h3>
+      <h3 style="font-size:18px; font-weight:800;">Share File or Cloud Link</h3>
       <button class="btn btn-sm" onclick="closeModal()">✕</button>
     </div>
     <form onsubmit="handleUploadFile(event)">
       <div class="field-group">
-        <label>File Name</label>
+        <label>Attach File (PDF, Image, Doc — max 1.5 MB)</label>
+        <input type="file" id="fFile" class="input-field" onchange="if(this.files[0] && !document.getElementById('fName').value) document.getElementById('fName').value = this.files[0].name">
+      </div>
+      <div class="field-group">
+        <label>Or Paste Cloud Link (Google Drive, OneDrive, GitHub)</label>
+        <input type="url" id="fUrl" class="input-field" placeholder="https://drive.google.com/...">
+      </div>
+      <div class="field-group">
+        <label>Display Name</label>
         <input id="fName" class="input-field" placeholder="e.g. Telemetry_Specs_v2.pdf" required>
       </div>
       <div class="field-group">
@@ -2421,11 +2574,7 @@ function openUploadFileModal() {
           <option value="Documentation">Documentation</option>
         </select>
       </div>
-      <div class="field-group">
-        <label>Simulated File Size</label>
-        <input id="fSize" class="input-field" value="1.8 MB">
-      </div>
-      <button type="submit" class="btn btn-primary" style="width:100%;">Upload File</button>
+      <button type="submit" class="btn btn-primary" style="width:100%;">Save to File Vault</button>
     </form>
   `);
 }
@@ -2434,14 +2583,42 @@ function handleUploadFile(e) {
   e.preventDefault();
   const name = document.getElementById('fName').value.trim();
   const category = document.getElementById('fCat').value;
-  const size = document.getElementById('fSize').value.trim();
+  const url = document.getElementById('fUrl').value.trim();
+  const fileInput = document.getElementById('fFile');
+  const file = fileInput.files[0];
+
+  if (file) {
+    if (file.size > 1.5 * 1024 * 1024) {
+      alert('File is larger than 1.5 MB. Please upload it to Google Drive and paste the link above instead!');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = function(evt) {
+      appState.files.unshift({
+        id: 'f-' + Date.now(),
+        name: name || file.name,
+        category,
+        size: (file.size / 1024).toFixed(1) + ' KB',
+        type: file.type || 'application/octet-stream',
+        dataUrl: evt.target.result,
+        uploadedBy: appState.currentUser,
+        date: new Date().toISOString().split('T')[0]
+      });
+      saveLocalState();
+      closeModal();
+      renderView();
+    };
+    reader.readAsDataURL(file);
+    return;
+  }
 
   appState.files.unshift({
     id: 'f-' + Date.now(),
     name,
     category,
-    size: size || '1.0 MB',
-    type: 'application/octet-stream',
+    size: url ? 'Cloud Link' : 'Note',
+    url: url || null,
+    type: 'link',
     uploadedBy: appState.currentUser,
     date: new Date().toISOString().split('T')[0]
   });
