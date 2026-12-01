@@ -129,6 +129,7 @@
     .app-container {
       display: flex;
       height: 100vh;
+      height: 100dvh;
       width: 100vw;
       overflow: hidden;
     }
@@ -354,7 +355,8 @@
       display: grid;
       grid-template-columns: 240px 1fr;
       height: calc(100vh - 130px);
-      min-height: 420px;
+      height: calc(100dvh - 130px);
+      min-height: 360px;
       background: var(--bg-surface);
       border: 1px solid var(--border);
       border-radius: var(--radius-md);
@@ -496,13 +498,14 @@
     <!-- Topbar -->
     <header class="topbar">
       <div class="topbar-left">
-        <button class="btn btn-sm" onclick="toggleSidebar()" id="mobileMenuBtn">☰</button>
+        <button class="btn btn-sm" onclick="toggleSidebar()" id="mobileMenuBtn" aria-label="Open navigation menu">☰</button>
         <div class="page-title" id="pageHeading">Dashboard</div>
       </div>
 
       <div class="topbar-right">
+        <span id="syncStatusPill" class="badge badge-tag" style="font-size:10px; text-transform:none;" title="Cloud sync status">⏳ Connecting...</span>
         <!-- Notification Dropdown -->
-        <button class="btn btn-sm" onclick="toggleNotifications()" style="position:relative;">
+        <button class="btn btn-sm" id="notifBellBtn" onclick="toggleNotifications()" aria-label="Toggle notifications" style="position:relative;">
           🔔 <span id="notifBadge" class="badge badge-high" style="position:absolute; top:-4px; right:-4px; font-size:9px; padding:2px 5px;">0</span>
         </button>
 
@@ -701,15 +704,95 @@ let appState = {
    ========================================================================== */
 let dbref = null;
 let cloudSyncStatus = 'Checking...';
+let syncPillText = '⏳ Connecting...';
+let syncPillClass = 'badge-tag';
+let syncVersion = 0;
 let lastSyncedSnapshot = '';
 let lastCloudState = null;
 let initialSyncPromise = null;
+let syncInFlight = false;
+let syncQueued = false;
+let syncForceFullQueued = false;
+let isPolling = false;
+let pendingRender = false;
 
 const SHARED_KEYS = [
   'roster', 'projects', 'tasks', 'tracksheets', 'channels',
   'messages', 'directMessages', 'meetings', 'announcements',
   'files', 'notes', 'notifications'
 ];
+
+function uid(prefix) {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function todayIST() {
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+  } catch {
+    const ist = new Date(Date.now() + 330 * 60000);
+    return ist.toISOString().split('T')[0];
+  }
+}
+
+function formatDateIST(ymd) {
+  if (!ymd) return 'No date';
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(ymd));
+  if (m) return `${m[3]}/${m[2]}/${m[1]}`;
+  return String(ymd);
+}
+
+function formatDateTimeIST(ts) {
+  try {
+    return new Intl.DateTimeFormat('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      day: '2-digit', month: '2-digit', year: 'numeric',
+      hour: '2-digit', minute: '2-digit', hour12: true
+    }).format(new Date(ts));
+  } catch {
+    return new Date(ts).toLocaleString();
+  }
+}
+
+function formatTimeIST(ts) {
+  try {
+    return new Intl.DateTimeFormat('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      hour: '2-digit', minute: '2-digit', hour12: true
+    }).format(new Date(ts));
+  } catch {
+    return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  }
+}
+
+function createRandomRoom() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+  let token = '';
+  if (window.crypto && window.crypto.getRandomValues) {
+    const arr = new Uint8Array(14);
+    window.crypto.getRandomValues(arr);
+    for (let i = 0; i < arr.length; i++) token += chars[arr[i] % chars.length];
+  } else {
+    for (let i = 0; i < 14; i++) token += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return 'BrahmanHub-' + token;
+}
+
+function setSyncPill(text, cls = 'badge-tag') {
+  syncPillText = text;
+  syncPillClass = cls;
+  const pill = document.getElementById('syncStatusPill');
+  if (pill) {
+    pill.textContent = text;
+    pill.className = 'badge ' + cls;
+  }
+}
+
+function apiHeaders(includeJson = false) {
+  const h = { 'X-Actor-Id': appState.currentUser };
+  if (includeJson) h['Content-Type'] = 'application/json';
+  return h;
+}
 
 function getSharedPayload() {
   const payload = {};
@@ -735,6 +818,24 @@ function computeDeltaOps(prev, curr) {
     }
   });
   return ops;
+}
+
+function applyClientOps(base, ops) {
+  const next = clonePayload(base);
+  for (const [key, delta] of Object.entries(ops || {})) {
+    let arr = Array.isArray(next[key]) ? [...next[key]] : [];
+    const delSet = new Set(delta.deletes || []);
+    if (delSet.size > 0) arr = arr.filter(x => !x || !delSet.has(x.id));
+    for (const item of (delta.upserts || [])) {
+      if (!item || !item.id) continue;
+      const idx = arr.findIndex(x => x && x.id === item.id);
+      if (idx > -1) arr[idx] = clonePayload(item);
+      else if (key === 'messages' || key === 'directMessages' || key === 'roster' || key === 'projects' || key === 'channels') arr.push(clonePayload(item));
+      else arr.unshift(clonePayload(item));
+    }
+    next[key] = arr;
+  }
+  return next;
 }
 
 function saveLocalPrefs() {
@@ -773,102 +874,192 @@ function loadLocalState() {
 
 let cloudSyncDebounce = null;
 function syncToCloud(forceFull = false) {
+  if (forceFull) syncForceFullQueued = true;
   if (cloudSyncDebounce) clearTimeout(cloudSyncDebounce);
-  cloudSyncDebounce = setTimeout(async () => {
-    try {
-      if (initialSyncPromise) await initialSyncPromise;
-      const current = getSharedPayload();
-      let reqBody;
-      if (forceFull || !lastCloudState) {
-        reqBody = { fullState: current };
-      } else {
-        const ops = computeDeltaOps(lastCloudState, current);
-        if (Object.keys(ops).length === 0) return;
-        reqBody = { ops };
-      }
-      lastCloudState = clonePayload(current);
-      lastSyncedSnapshot = JSON.stringify(current);
+  cloudSyncDebounce = setTimeout(flushCloudSync, 200);
+}
 
-      const res = await fetch('/api/state', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(reqBody)
-      });
-      if (res.ok) {
-        const json = await res.json();
-        cloudSyncStatus = json.message || '🟢 Live synced with MongoDB Atlas';
-        if (json.data && json.data.roster) {
-          const merged = {};
-          SHARED_KEYS.forEach(k => {
-            if (json.data[k] !== undefined) merged[k] = json.data[k];
-          });
-          Object.assign(appState, merged);
-          lastCloudState = clonePayload(getSharedPayload());
-          lastSyncedSnapshot = JSON.stringify(lastCloudState);
-          localStorage.setItem('brahman_master_v2', lastSyncedSnapshot);
-          if (!isUserInteracting()) renderView();
+async function flushCloudSync() {
+  if (syncInFlight) {
+    syncQueued = true;
+    return;
+  }
+  syncInFlight = true;
+  const forceFull = syncForceFullQueued;
+  syncForceFullQueued = false;
+
+  try {
+    if (initialSyncPromise) await initialSyncPromise;
+    const sentState = getSharedPayload();
+    let reqBody;
+    if (forceFull || !lastCloudState) {
+      reqBody = { fullState: sentState };
+    } else {
+      const ops = computeDeltaOps(lastCloudState, sentState);
+      if (Object.keys(ops).length === 0) return;
+      reqBody = { ops };
+    }
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 10000) : null;
+    const res = await fetch('/api/state', {
+      method: 'POST',
+      headers: apiHeaders(true),
+      body: JSON.stringify(reqBody),
+      signal: controller ? controller.signal : undefined
+    });
+    if (timer) clearTimeout(timer);
+
+    if (!res.ok) {
+      const errJson = await res.json().catch(() => ({}));
+      const msg = errJson.error || `Sync failed (${res.status})`;
+      cloudSyncStatus = '🔴 ' + msg;
+      setSyncPill('🔴 Sync error', 'badge-high');
+      if (res.status === 400 || res.status === 403 || res.status === 413) {
+        alert(msg);
+        // Revert rejected local change from last known good cloud state
+        if (lastCloudState) {
+          Object.assign(appState, clonePayload(lastCloudState));
+          localStorage.setItem('brahman_master_v2', JSON.stringify(getSharedPayload()));
+          renderView();
         }
       }
-    } catch (e) {
-      cloudSyncStatus = 'Offline mode (LocalStorage active)';
+      return;
     }
-  }, 250);
+
+    const json = await res.json();
+    if (json.version) syncVersion = json.version;
+    cloudSyncStatus = json.message || '🟢 Live synced with MongoDB Atlas';
+    setSyncPill(json.source === 'mongodb' ? '🟢 Synced' : '🟡 Local Server', json.source === 'mongodb' ? 'badge-low' : 'badge-med');
+
+    // Only advance lastCloudState AFTER res.ok, then preserve any newer local edits made while POST was in flight!
+    const currentNow = getSharedPayload();
+    const newerLocalOps = computeDeltaOps(sentState, currentNow);
+    if (json.data && json.data.roster) {
+      const serverBase = {};
+      SHARED_KEYS.forEach(k => {
+        if (json.data[k] !== undefined) serverBase[k] = json.data[k];
+      });
+      lastCloudState = clonePayload(serverBase);
+      lastSyncedSnapshot = JSON.stringify(lastCloudState);
+      const merged = Object.keys(newerLocalOps).length > 0 ? applyClientOps(serverBase, newerLocalOps) : serverBase;
+      Object.assign(appState, merged);
+      localStorage.setItem('brahman_master_v2', JSON.stringify(getSharedPayload()));
+      if (Object.keys(newerLocalOps).length > 0) {
+        syncQueued = true;
+      } else if (!isUserInteracting()) {
+        renderView();
+      } else {
+        pendingRender = true;
+      }
+    } else {
+      lastCloudState = clonePayload(sentState);
+      lastSyncedSnapshot = JSON.stringify(lastCloudState);
+    }
+  } catch (e) {
+    cloudSyncStatus = '🟠 Offline — saved locally';
+    setSyncPill('🟠 Offline — saved locally', 'badge-med');
+  } finally {
+    syncInFlight = false;
+    if (syncQueued) {
+      syncQueued = false;
+      flushCloudSync();
+    }
+  }
 }
 
 function isUserInteracting() {
   const modalOpen = document.getElementById('modalBackdrop')?.classList.contains('active');
   const activeEl = document.activeElement;
   const typing = activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'SELECT');
-  return modalOpen || typing;
+  return Boolean(modalOpen || typing);
+}
+
+function flushPendingRender() {
+  if (pendingRender && !isUserInteracting()) {
+    pendingRender = false;
+    renderView();
+  }
 }
 
 async function syncFromCloud(isInitial = false) {
+  if (isPolling) return;
+  isPolling = true;
   try {
-    const res = await fetch('/api/state');
-    if (res.ok) {
-      const json = await res.json();
-      if (json.data && json.data.roster) {
-        const incoming = {};
-        SHARED_KEYS.forEach(k => {
-          if (json.data[k] !== undefined) incoming[k] = json.data[k];
-        });
-        const incomingSnapshot = JSON.stringify(incoming);
-        cloudSyncStatus = json.source === 'mongodb' ? '🟢 Live synced with MongoDB Atlas' : '🟡 Memory sync (No MongoDB URI)';
+    const qs = (!isInitial && syncVersion > 0) ? `?sinceVersion=${syncVersion}` : '';
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 10000) : null;
+    const res = await fetch('/api/state' + qs, {
+      headers: apiHeaders(false),
+      signal: controller ? controller.signal : undefined
+    });
+    if (timer) clearTimeout(timer);
 
-        if (incomingSnapshot !== lastSyncedSnapshot || isInitial) {
-          Object.assign(appState, incoming);
-          lastCloudState = clonePayload(getSharedPayload());
-          lastSyncedSnapshot = JSON.stringify(lastCloudState);
-          localStorage.setItem('brahman_master_v2', lastSyncedSnapshot);
-          if (!isUserInteracting()) {
-            renderView();
-          }
+    if (!res.ok) {
+      cloudSyncStatus = '🔴 Server error (' + res.status + ')';
+      setSyncPill('🔴 Sync error', 'badge-high');
+      return;
+    }
+
+    const json = await res.json();
+    if (json.version) syncVersion = json.version;
+    if (json.unchanged) {
+      cloudSyncStatus = json.source === 'mongodb' ? '🟢 Live synced with MongoDB Atlas' : '🟡 Local Server';
+      setSyncPill(json.source === 'mongodb' ? '🟢 Synced' : '🟡 Local Server', json.source === 'mongodb' ? 'badge-low' : 'badge-med');
+      return;
+    }
+
+    if (json.data && json.data.roster) {
+      const incoming = {};
+      SHARED_KEYS.forEach(k => {
+        if (json.data[k] !== undefined) incoming[k] = json.data[k];
+      });
+      const incomingSnapshot = JSON.stringify(incoming);
+      cloudSyncStatus = json.source === 'mongodb' ? '🟢 Live synced with MongoDB Atlas' : '🟡 Memory sync (No MongoDB URI)';
+      setSyncPill(json.source === 'mongodb' ? '🟢 Synced' : '🟡 Local Server', json.source === 'mongodb' ? 'badge-low' : 'badge-med');
+
+      if (incomingSnapshot !== lastSyncedSnapshot || isInitial) {
+        const localNow = getSharedPayload();
+        const unsentOps = lastCloudState ? computeDeltaOps(lastCloudState, localNow) : {};
+        lastCloudState = clonePayload(incoming);
+        lastSyncedSnapshot = incomingSnapshot;
+        const merged = Object.keys(unsentOps).length > 0 ? applyClientOps(incoming, unsentOps) : incoming;
+        Object.assign(appState, merged);
+        localStorage.setItem('brahman_master_v2', JSON.stringify(getSharedPayload()));
+        if (!isUserInteracting()) {
+          pendingRender = false;
+          renderView();
+        } else {
+          pendingRender = true;
         }
-      } else if (json.source === 'mongodb' && !json.initialized) {
-        // First time anyone connects to this fresh MongoDB Atlas database: seed defaults!
-        const seedRes = await fetch('/api/state', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ seedState: getSharedPayload() })
-        });
-        if (seedRes.ok) {
-          const seedJson = await seedRes.json();
-          if (seedJson.data && seedJson.data.roster) {
-            SHARED_KEYS.forEach(k => {
-              if (seedJson.data[k] !== undefined) appState[k] = seedJson.data[k];
-            });
-          }
-          lastCloudState = clonePayload(getSharedPayload());
-          lastSyncedSnapshot = JSON.stringify(lastCloudState);
-          cloudSyncStatus = '🟢 Live synced with MongoDB Atlas';
-          if (!isUserInteracting()) renderView();
+      }
+    } else if (!json.initialized) {
+      const seedRes = await fetch('/api/state', {
+        method: 'POST',
+        headers: apiHeaders(true),
+        body: JSON.stringify({ seedState: getSharedPayload() })
+      });
+      if (seedRes.ok) {
+        const seedJson = await seedRes.json();
+        if (seedJson.version) syncVersion = seedJson.version;
+        if (seedJson.data && seedJson.data.roster) {
+          SHARED_KEYS.forEach(k => {
+            if (seedJson.data[k] !== undefined) appState[k] = seedJson.data[k];
+          });
         }
-      } else {
-        cloudSyncStatus = json.source === 'mongodb' ? '🟢 Live synced with MongoDB Atlas' : '🟡 Ready';
+        lastCloudState = clonePayload(getSharedPayload());
+        lastSyncedSnapshot = JSON.stringify(lastCloudState);
+        cloudSyncStatus = seedJson.source === 'mongodb' ? '🟢 Live synced with MongoDB Atlas' : '🟡 Local Server';
+        setSyncPill(seedJson.source === 'mongodb' ? '🟢 Synced' : '🟡 Local Server', seedJson.source === 'mongodb' ? 'badge-low' : 'badge-med');
+        if (!isUserInteracting()) renderView();
+        else pendingRender = true;
       }
     }
   } catch (e) {
-    cloudSyncStatus = 'Offline / LocalStorage fallback';
+    cloudSyncStatus = '🟠 Offline — saved locally';
+    setSyncPill('🟠 Offline — saved locally', 'badge-med');
+  } finally {
+    isPolling = false;
   }
 }
 
@@ -938,14 +1129,21 @@ function navigate(tab) {
   renderView();
 }
 
-function renderView() {
+function renderView(preserveChatScroll = true) {
   const container = document.getElementById('contentArea');
   const heading = document.getElementById('pageHeading');
   const user = me();
 
+  const prevScrollTop = container ? container.scrollTop : 0;
+  const prevChatBox = document.getElementById('chatBox');
+  const prevChatScrollTop = prevChatBox ? prevChatBox.scrollTop : 0;
+  const wasNearBottom = prevChatBox ? (prevChatBox.scrollHeight - prevChatBox.scrollTop - prevChatBox.clientHeight < 80) : true;
+  const prevActiveTab = container.dataset ? container.dataset.tab : null;
+
   document.getElementById('userName').textContent = user.name;
   document.getElementById('userRole').textContent = user.role;
   document.getElementById('userAvatar').textContent = user.avatar;
+  setSyncPill(syncPillText, syncPillClass);
   updateNotifBadge();
 
   switch (appState.activeTab) {
@@ -968,7 +1166,12 @@ function renderView() {
     case 'chat':
       heading.textContent = 'Team Mission Chat';
       container.innerHTML = viewChat();
-      scrollToBottom();
+      if (!preserveChatScroll || prevActiveTab !== 'chat' || wasNearBottom) {
+        scrollToBottom();
+      } else {
+        const nextBox = document.getElementById('chatBox');
+        if (nextBox) nextBox.scrollTop = prevChatScrollTop;
+      }
       break;
     case 'meetings':
       heading.textContent = 'Video Meetings & Attendance';
@@ -1013,6 +1216,10 @@ function renderView() {
     default:
       heading.textContent = 'Dashboard';
       container.innerHTML = viewDashboard();
+  }
+  if (container.dataset) container.dataset.tab = appState.activeTab;
+  if (prevActiveTab === appState.activeTab && container.scrollTop !== undefined) {
+    container.scrollTop = prevScrollTop;
   }
 }
 
@@ -1081,17 +1288,19 @@ function viewDashboard() {
           </div>
           <div style="display:flex; flex-direction:column; gap:10px;">
             ${myTasks.length === 0 ? '<div style="color:var(--text-dim); padding:16px 0;">No pending tasks assigned to you.</div>' :
-              myTasks.slice(0, 4).map(t => `
+              myTasks.slice(0, 4).map(t => {
+                const isOverdue = t.due && t.status !== 'Completed' && t.due < todayIST();
+                return `
                 <div class="track-step-item">
                   <div style="flex:1;">
-                    <div style="font-weight:600; font-size:13px; text-decoration:${t.status === 'Completed' ? 'line-through' : 'none'}; color:${t.status === 'Completed' ? 'var(--text-dim)' : 'var(--text)'};">${safe(t.title)}</div>
-                    <small style="color:var(--text-muted); font-size:11px;">Due: ${t.due || 'No date'} · Priority: <span class="badge badge-${t.priority.toLowerCase()}">${t.priority}</span></small>
+                    <div style="font-weight:600; font-size:13px; text-decoration:${t.status === 'Completed' ? 'line-through' : 'none'}; color:${t.status === 'Completed' ? 'var(--text-dim)' : 'var(--text)'};">${safe(t.title)} ${isOverdue ? '<span class="badge badge-high" style="font-size:9px;">Overdue</span>' : ''}</div>
+                    <small style="color:var(--text-muted); font-size:11px;">Due: ${formatDateIST(t.due)} · Priority: <span class="badge badge-${t.priority.toLowerCase()}">${t.priority}</span></small>
                   </div>
-                  <button class="btn btn-sm ${t.status === 'Completed' ? 'btn-success' : ''}" onclick="quickToggleTask('${t.id}')">
+                  <button class="btn btn-sm ${t.status === 'Completed' ? 'btn-success' : ''}" onclick="quickToggleTask('${safe(t.id)}')">
                     ${t.status === 'Completed' ? '✓ Done' : 'Complete'}
                   </button>
                 </div>
-              `).join('')
+              `;}).join('')
             }
           </div>
         </div>
@@ -1110,7 +1319,7 @@ function viewDashboard() {
                   <span class="badge badge-${a.priority.toLowerCase()}">${a.priority}</span>
                 </div>
                 <p style="color:var(--text-muted); font-size:12px; margin-bottom:6px;">${safe(a.body)}</p>
-                <small style="color:var(--text-dim); font-size:10px;">Posted by ${getUser(a.by).name} · ${new Date(a.ts).toLocaleDateString()}</small>
+                <small style="color:var(--text-dim); font-size:10px;">Posted by ${safe(getUser(a.by).name)} · ${formatDateTimeIST(a.ts)}</small>
               </div>
             `).join('')}
           </div>
@@ -1217,9 +1426,10 @@ function renderTrackSheetCards(sheets) {
     const totalCount = ts.steps.length;
     const pct = totalCount > 0 ? Math.round((coveredCount / totalCount) * 100) : 0;
     const proj = appState.projects.find(p => p.id === ts.projectId);
+    const canEditSheet = ts.ownerId === appState.currentUser || isHostOrTeacher();
 
     return `
-      <div class="card" id="ts-card-${ts.id}">
+      <div class="card" id="ts-card-${safe(ts.id)}">
         <!-- TrackSheet Header -->
         <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:12px; margin-bottom:14px;">
           <div>
@@ -1228,11 +1438,11 @@ function renderTrackSheetCards(sheets) {
               <span style="font-weight:700; font-size:16px;">${safe(ts.title)}</span>
               <span class="badge badge-tag">${proj ? safe(proj.name) : 'Mission Plan'}</span>
             </div>
-            <div style="color:var(--text-muted); font-size:13px;">Lead: <b>${owner.name}</b> (${owner.role}) · <i>Goal: ${safe(ts.goal)}</i></div>
+            <div style="color:var(--text-muted); font-size:13px;">Lead: <b>${safe(owner.name)}</b> (${safe(owner.role)}) · <i>Goal: ${safe(ts.goal)}</i></div>
           </div>
           <div style="display:flex; gap:8px;">
-            <button class="btn btn-sm" onclick="openAddStepModal('${ts.id}')">+ Add Micro-Step</button>
-            ${(ts.ownerId === appState.currentUser || isHostOrTeacher()) ? `<button class="btn btn-sm btn-danger" onclick="deleteTrackSheet('${ts.id}')">✕</button>` : ''}
+            ${canEditSheet ? `<button class="btn btn-sm" onclick="openAddStepModal('${safe(ts.id)}')">+ Add Micro-Step</button>` : ''}
+            ${canEditSheet ? `<button class="btn btn-sm btn-danger" onclick="deleteTrackSheet('${safe(ts.id)}')" aria-label="Delete TrackSheet">✕</button>` : ''}
           </div>
         </div>
 
@@ -1249,14 +1459,14 @@ function renderTrackSheetCards(sheets) {
 
         <!-- Step Checklist -->
         <div style="display:flex; flex-direction:column; gap:8px;">
-          ${ts.steps.map(s => `
+          ${ts.steps.map((s, sIdx) => `
             <div class="track-step-item ${s.covered ? 'is-covered' : ''}">
               <div style="display:flex; align-items:center; gap:12px; flex:1;">
-                <div class="track-checkbox ${s.covered ? 'checked' : ''}" onclick="toggleTrackStep('${ts.id}', '${s.id}')">
+                <div class="track-checkbox ${s.covered ? 'checked' : ''}" ${canEditSheet ? `onclick="toggleTrackStep('${safe(ts.id)}', '${safe(s.id)}')" role="checkbox" aria-checked="${s.covered}"` : 'style="cursor:default; opacity:0.85;"'}>
                   ${s.covered ? '✓' : ''}
                 </div>
                 <div>
-                  <div style="display:flex; align-items:center; gap:8px;">
+                  <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
                     <span style="font-weight:600; font-size:13px; text-decoration:${s.covered ? 'line-through' : 'none'}; color:${s.covered ? 'var(--text-dim)' : 'var(--text)'};">
                       ${safe(s.title)}
                     </span>
@@ -1273,10 +1483,12 @@ function renderTrackSheetCards(sheets) {
                 </div>
               </div>
 
-              <div style="display:flex; gap:6px; align-items:center;">
-                ${isHostOrTeacher() ? `<button class="btn btn-sm ${s.mentorApproved ? 'btn-success' : ''}" onclick="toggleMentorVerify('${ts.id}', '${s.id}')" title="Mentor Sign-off">${s.mentorApproved ? '✓ Verified' : 'Verify'}</button>` : ''}
-                <button class="btn btn-sm" onclick="promptEditStepNote('${ts.id}', '${s.id}')" title="Add note/update">✏️</button>
-                ${(ts.ownerId === appState.currentUser || isHostOrTeacher()) ? `<button class="btn btn-sm btn-danger" onclick="deleteTrackStep('${ts.id}', '${s.id}')" title="Delete step">✕</button>` : ''}
+              <div style="display:flex; gap:4px; align-items:center; flex-wrap:wrap;">
+                ${isHostOrTeacher() ? `<button class="btn btn-sm ${s.mentorApproved ? 'btn-success' : ''}" onclick="toggleMentorVerify('${safe(ts.id)}', '${safe(s.id)}')" title="Mentor Sign-off">${s.mentorApproved ? '✓ Verified' : 'Verify'}</button>` : ''}
+                ${canEditSheet ? `<button class="btn btn-sm" onclick="moveTrackStep('${safe(ts.id)}', '${safe(s.id)}', -1)" ${sIdx === 0 ? 'disabled style="opacity:0.35;cursor:not-allowed;"' : ''} aria-label="Move step up">▲</button>` : ''}
+                ${canEditSheet ? `<button class="btn btn-sm" onclick="moveTrackStep('${safe(ts.id)}', '${safe(s.id)}', 1)" ${sIdx === ts.steps.length - 1 ? 'disabled style="opacity:0.35;cursor:not-allowed;"' : ''} aria-label="Move step down">▼</button>` : ''}
+                ${canEditSheet ? `<button class="btn btn-sm" onclick="openEditStepModal('${safe(ts.id)}', '${safe(s.id)}')" title="Edit step & notes" aria-label="Edit step">✏️</button>` : ''}
+                ${canEditSheet ? `<button class="btn btn-sm btn-danger" onclick="deleteTrackStep('${safe(ts.id)}', '${safe(s.id)}')" title="Delete step" aria-label="Delete step">✕</button>` : ''}
               </div>
             </div>
           `).join('')}
@@ -1298,14 +1510,30 @@ function filterTrackSheets(mode) {
   renderView();
 }
 
+function moveTrackStep(sheetId, stepId, delta) {
+  const sheet = appState.tracksheets.find(s => s.id === sheetId);
+  if (!sheet) return;
+  if (sheet.ownerId !== appState.currentUser && !isHostOrTeacher()) return;
+  const idx = sheet.steps.findIndex(st => st.id === stepId);
+  const target = idx + delta;
+  if (idx === -1 || target < 0 || target >= sheet.steps.length) return;
+  const [item] = sheet.steps.splice(idx, 1);
+  sheet.steps.splice(target, 0, item);
+  saveLocalState();
+  renderView();
+}
+
 function deleteTrackStep(sheetId, stepId) {
   const sheet = appState.tracksheets.find(s => s.id === sheetId);
   if (!sheet) return;
+  if (sheet.ownerId !== appState.currentUser && !isHostOrTeacher()) return;
   if (sheet.steps.length <= 1) {
     alert('A TrackSheet must have at least one step. Add another step first or delete the entire TrackSheet.');
     return;
   }
   if (confirm('Remove this micro-step from the TrackSheet?')) {
+    sheet._deletedStepIds = Array.isArray(sheet._deletedStepIds) ? sheet._deletedStepIds : [];
+    sheet._deletedStepIds.push(stepId);
     sheet.steps = sheet.steps.filter(st => st.id !== stepId);
     saveLocalState();
     renderView();
@@ -1315,30 +1543,73 @@ function deleteTrackStep(sheetId, stepId) {
 function toggleTrackStep(sheetId, stepId) {
   const sheet = appState.tracksheets.find(s => s.id === sheetId);
   if (!sheet) return;
+  if (sheet.ownerId !== appState.currentUser && !isHostOrTeacher()) return;
   const step = sheet.steps.find(st => st.id === stepId);
   if (!step) return;
 
   step.covered = !step.covered;
-  // Reward XP
-  const user = getUser(sheet.ownerId);
-  user.xp = (user.xp || 0) + (step.covered ? 50 : -50);
+  step._ts = Date.now();
+  // Clear mentor approval when un-completing a step so uncompleted work is never marked Verified
+  if (!step.covered) {
+    step.mentorApproved = false;
+  }
 
   saveLocalState();
   renderView();
 }
 
-function promptEditStepNote(sheetId, stepId) {
+function openEditStepModal(sheetId, stepId) {
+  const sheet = appState.tracksheets.find(s => s.id === sheetId);
+  if (!sheet) return;
+  if (sheet.ownerId !== appState.currentUser && !isHostOrTeacher()) return;
+  const step = sheet.steps.find(st => st.id === stepId);
+  if (!step) return;
+
+  openModal(`
+    <div class="modal-header">
+      <h3 style="font-size:18px; font-weight:800;">Edit Micro-Step</h3>
+      <button class="btn btn-sm" onclick="closeModal()" aria-label="Close modal">✕</button>
+    </div>
+    <form onsubmit="handleEditStep(event, '${safe(sheetId)}', '${safe(stepId)}')">
+      <div class="field-group">
+        <label>Phase / Milestone</label>
+        <input id="editStepPhase" class="input-field" value="${safe(step.phase || '')}" required>
+      </div>
+      <div class="field-group">
+        <label>Micro-Step Title</label>
+        <input id="editStepTitle" class="input-field" value="${safe(step.title)}" required>
+      </div>
+      <div class="field-group">
+        <label>Progress Notes</label>
+        <textarea id="editStepNotes" class="input-field">${safe(step.notes || '')}</textarea>
+      </div>
+      <button type="submit" class="btn btn-primary" style="width:100%;">Save Changes</button>
+    </form>
+  `);
+}
+
+function handleEditStep(e, sheetId, stepId) {
+  e.preventDefault();
   const sheet = appState.tracksheets.find(s => s.id === sheetId);
   if (!sheet) return;
   const step = sheet.steps.find(st => st.id === stepId);
   if (!step) return;
 
-  const newNote = prompt('Update notes/observations for this step:', step.notes || '');
-  if (newNote !== null) {
-    step.notes = newNote;
-    saveLocalState();
-    renderView();
+  const newPhase = document.getElementById('editStepPhase').value.trim();
+  const newTitle = document.getElementById('editStepTitle').value.trim();
+  const newNotes = document.getElementById('editStepNotes').value.trim();
+
+  if (newTitle !== step.title || newPhase !== step.phase) {
+    step.mentorApproved = false;
   }
+  step.phase = newPhase;
+  step.title = newTitle;
+  step.notes = newNotes;
+  step._ts = Date.now();
+
+  saveLocalState();
+  closeModal();
+  renderView();
 }
 
 function toggleMentorVerify(sheetId, stepId) {
@@ -1349,6 +1620,7 @@ function toggleMentorVerify(sheetId, stepId) {
   if (!step) return;
 
   step.mentorApproved = !step.mentorApproved;
+  step._ts = Date.now();
   if (step.mentorApproved) {
     const note = prompt('Optional mentor feedback/remark (leave blank to just verify):', step.mentorNote || '');
     if (note !== null) step.mentorNote = note.trim();
@@ -1363,6 +1635,8 @@ function toggleMentorVerify(sheetId, stepId) {
 }
 
 function deleteTrackSheet(sheetId) {
+  const sheet = appState.tracksheets.find(s => s.id === sheetId);
+  if (!sheet || (sheet.ownerId !== appState.currentUser && !isHostOrTeacher())) return;
   if (confirm('Are you sure you want to delete this TrackSheet?')) {
     appState.tracksheets = appState.tracksheets.filter(s => s.id !== sheetId);
     saveLocalState();
@@ -1403,14 +1677,20 @@ function viewTasks() {
                   const subDone = (t.subtasks || []).filter(s => s.done).length;
                   const subTotal = (t.subtasks || []).length;
                   const pct = subTotal > 0 ? Math.round((subDone / subTotal) * 100) : 0;
+                  const canEditTask = t.createdBy === appState.currentUser || t.assignee === appState.currentUser || isHostOrTeacher();
+                  const isOverdue = t.due && t.status !== 'Completed' && t.due < todayIST();
 
                   return `
                     <div class="task-card">
-                      <div style="display:flex; justify-content:space-between; align-items:center;">
-                        <span class="badge badge-${t.priority.toLowerCase()}">${t.priority}</span>
-                        <div style="display:flex; align-items:center; gap:6px;">
-                          <small style="color:var(--text-dim); font-size:10px;">${t.due || 'No Due Date'}</small>
-                          ${(t.createdBy === appState.currentUser || t.assignee === appState.currentUser || isHostOrTeacher()) ? `<button class="btn btn-sm btn-danger" style="padding:2px 6px; font-size:10px;" onclick="deleteTask('${t.id}')" title="Delete Task">✕</button>` : ''}
+                      <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                        <div style="display:flex; gap:4px; align-items:center;">
+                          <span class="badge badge-${t.priority.toLowerCase()}">${t.priority}</span>
+                          ${isOverdue ? '<span class="badge badge-high" style="font-size:9px;">Overdue</span>' : ''}
+                        </div>
+                        <div style="display:flex; align-items:center; gap:4px;">
+                          <small style="color:var(--text-dim); font-size:10px;">${formatDateIST(t.due)}</small>
+                          ${canEditTask ? `<button class="btn btn-sm" style="padding:2px 6px; font-size:10px;" onclick="openEditTaskModal('${safe(t.id)}')" title="Edit Task" aria-label="Edit Task">✏️</button>` : ''}
+                          ${canEditTask ? `<button class="btn btn-sm btn-danger" style="padding:2px 6px; font-size:10px;" onclick="deleteTask('${safe(t.id)}')" title="Delete Task" aria-label="Delete Task">✕</button>` : ''}
                         </div>
                       </div>
 
@@ -1429,7 +1709,7 @@ function viewTasks() {
                           </div>
                           <div style="display:flex; flex-direction:column; gap:4px;">
                             ${t.subtasks.map(st => `
-                              <div style="display:flex; align-items:center; gap:6px; cursor:pointer;" onclick="toggleSubtask('${t.id}', '${st.id}')">
+                              <div style="display:flex; align-items:center; gap:6px; cursor:${canEditTask ? 'pointer' : 'default'};" ${canEditTask ? `onclick="toggleSubtask('${safe(t.id)}', '${safe(st.id)}')"` : ''}>
                                 <span style="font-size:12px;">${st.done ? '☑' : '☐'}</span>
                                 <span style="text-decoration:${st.done ? 'line-through' : 'none'}; color:${st.done ? 'var(--text-dim)' : 'var(--text)'};">${safe(st.title)}</span>
                               </div>
@@ -1438,14 +1718,16 @@ function viewTasks() {
                         </div>
                       ` : ''}
 
-                      <div style="display:flex; justify-content:space-between; align-items:center; margin-top:4px; pt-2; border-top:1px solid var(--border); padding-top:8px;">
+                      <div style="display:flex; justify-content:space-between; align-items:center; margin-top:4px; border-top:1px solid var(--border); padding-top:8px;">
                         <div style="display:flex; align-items:center; gap:6px; font-size:12px;">
                           <span>${assignee.avatar}</span>
-                          <span>${assignee.name}</span>
+                          <span>${safe(assignee.name)}</span>
                         </div>
-                        <select onchange="changeTaskStatus('${t.id}', this.value)" style="padding:3px 6px; font-size:11px; background:var(--bg-surface); border:1px solid var(--border); border-radius:4px;">
-                          ${statuses.map(s => `<option value="${s}" ${s === t.status ? 'selected' : ''}>${s}</option>`).join('')}
-                        </select>
+                        ${canEditTask ? `
+                          <select onchange="changeTaskStatus('${safe(t.id)}', this.value)" aria-label="Task status" style="padding:3px 6px; font-size:11px; background:var(--bg-surface); border:1px solid var(--border); border-radius:4px;">
+                            ${statuses.map(s => `<option value="${s}" ${s === t.status ? 'selected' : ''}>${s}</option>`).join('')}
+                          </select>
+                        ` : `<span class="badge badge-tag">${t.status}</span>`}
                       </div>
                     </div>
                   `;
@@ -1462,6 +1744,7 @@ function viewTasks() {
 function quickToggleTask(taskId) {
   const t = appState.tasks.find(x => x.id === taskId);
   if (!t) return;
+  if (t.createdBy !== appState.currentUser && t.assignee !== appState.currentUser && !isHostOrTeacher()) return;
   t.status = t.status === 'Completed' ? 'To Do' : 'Completed';
   saveLocalState();
   renderView();
@@ -1470,9 +1753,11 @@ function quickToggleTask(taskId) {
 function toggleSubtask(taskId, subId) {
   const t = appState.tasks.find(x => x.id === taskId);
   if (!t) return;
+  if (t.createdBy !== appState.currentUser && t.assignee !== appState.currentUser && !isHostOrTeacher()) return;
   const st = t.subtasks.find(s => s.id === subId);
   if (!st) return;
   st.done = !st.done;
+  st._ts = Date.now();
   saveLocalState();
   renderView();
 }
@@ -1480,14 +1765,73 @@ function toggleSubtask(taskId, subId) {
 function changeTaskStatus(taskId, newStatus) {
   const t = appState.tasks.find(x => x.id === taskId);
   if (!t) return;
+  if (t.createdBy !== appState.currentUser && t.assignee !== appState.currentUser && !isHostOrTeacher()) return;
   t.status = newStatus;
   saveLocalState();
   renderView();
 }
 
+function openEditTaskModal(taskId) {
+  const t = appState.tasks.find(x => x.id === taskId);
+  if (!t) return;
+  if (t.createdBy !== appState.currentUser && t.assignee !== appState.currentUser && !isHostOrTeacher()) return;
+
+  openModal(`
+    <div class="modal-header">
+      <h3 style="font-size:18px; font-weight:800;">Edit Task</h3>
+      <button class="btn btn-sm" onclick="closeModal()" aria-label="Close modal">✕</button>
+    </div>
+    <form onsubmit="handleEditTask(event, '${safe(taskId)}')">
+      <div class="field-group">
+        <label>Task Title</label>
+        <input id="editTaskTitle" class="input-field" value="${safe(t.title)}" required>
+      </div>
+      <div class="field-group">
+        <label>Description</label>
+        <textarea id="editTaskDesc" class="input-field">${safe(t.description || '')}</textarea>
+      </div>
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px;">
+        <div class="field-group">
+          <label>Assignee</label>
+          <select id="editTaskAssignee" class="input-field">
+            ${appState.roster.map(u => `<option value="${safe(u.id)}" ${u.id === t.assignee ? 'selected' : ''}>${safe(u.name)}</option>`).join('')}
+          </select>
+        </div>
+        <div class="field-group">
+          <label>Priority</label>
+          <select id="editTaskPriority" class="input-field">
+            ${['High', 'Medium', 'Low'].map(p => `<option value="${p}" ${p === t.priority ? 'selected' : ''}>${p}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+      <div class="field-group">
+        <label>Deadline</label>
+        <input type="date" id="editTaskDue" class="input-field" value="${safe(t.due || '')}">
+      </div>
+      <button type="submit" class="btn btn-primary" style="width:100%;">Save Task</button>
+    </form>
+  `);
+}
+
+function handleEditTask(e, taskId) {
+  e.preventDefault();
+  const t = appState.tasks.find(x => x.id === taskId);
+  if (!t) return;
+  t.title = document.getElementById('editTaskTitle').value.trim();
+  t.description = document.getElementById('editTaskDesc').value.trim();
+  t.assignee = document.getElementById('editTaskAssignee').value;
+  t.priority = document.getElementById('editTaskPriority').value;
+  t.due = document.getElementById('editTaskDue').value;
+  saveLocalState();
+  closeModal();
+  renderView();
+}
+
 function deleteTask(taskId) {
+  const t = appState.tasks.find(x => x.id === taskId);
+  if (!t || (t.createdBy !== appState.currentUser && t.assignee !== appState.currentUser && !isHostOrTeacher())) return;
   if (confirm('Delete this task permanently?')) {
-    appState.tasks = appState.tasks.filter(t => t.id !== taskId);
+    appState.tasks = appState.tasks.filter(x => x.id !== taskId);
     saveLocalState();
     renderView();
   }
@@ -1518,7 +1862,7 @@ function viewProjects() {
               <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:10px;">
                 <div>
                   <h3 style="font-size:17px; font-weight:800;">${safe(p.name)}</h3>
-                  <small style="color:var(--text-dim); font-size:11px;">Lead: ${lead.avatar} ${lead.name} · Deadline: ${p.deadline}</small>
+                  <small style="color:var(--text-dim); font-size:11px;">Lead: ${lead.avatar} ${safe(lead.name)} · Deadline: ${formatDateIST(p.deadline)}</small>
                 </div>
                 <span class="badge badge-tag">${p.status}</span>
               </div>
@@ -1601,8 +1945,8 @@ function viewChat() {
           <div style="font-size:11px; font-weight:700; color:var(--text-dim); text-transform:uppercase; margin-bottom:8px;">Direct Messages</div>
           <div style="display:flex; flex-direction:column; gap:4px;">
             ${appState.roster.filter(u => u.id !== appState.currentUser).map(u => `
-              <button class="btn btn-sm" style="justify-content:flex-start; ${isDm && activeDmUserId === u.id ? 'background:var(--bg-surface-2); border-color:var(--accent); font-weight:700;' : ''}" onclick="startDM('${u.id}')">
-                <span>${u.avatar}</span> <span>${u.name}</span>
+              <button class="btn btn-sm" style="justify-content:flex-start; ${isDm && activeDmUserId === u.id ? 'background:var(--bg-surface-2); border-color:var(--accent); font-weight:700;' : ''}" onclick="startDM('${safe(u.id)}')">
+                <span>${u.avatar}</span> <span>${safe(u.name)}</span>
               </button>
             `).join('')}
           </div>
@@ -1639,19 +1983,19 @@ function viewChat() {
             return `
               <div class="chat-msg ${isMine ? 'mine' : ''}">
                 <div style="display:flex; align-items:center; gap:6px; font-size:11px; margin-bottom:2px;">
-                  <b>${sender.avatar} ${sender.name}</b>
-                  <small style="color:var(--text-dim);">${new Date(m.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</small>
+                  <b>${sender.avatar} ${safe(sender.name)}</b>
+                  <small style="color:var(--text-dim);">${formatTimeIST(m.ts)}</small>
                 </div>
                 <div style="font-size:13px; line-height:1.4;">${safe(m.text)}</div>
 
                 <!-- Reactions -->
                 <div class="reaction-bar">
                   ${Object.entries(reactions).map(([emoji, users]) => `
-                    <button class="reaction-pill" onclick="reactToMessage('${m.id}', '${emoji}')">
+                    <button class="reaction-pill" onclick="reactToMessage('${safe(m.id)}', '${emoji}')">
                       ${emoji} <span>${users.length}</span>
                     </button>
                   `).join('')}
-                  <button class="reaction-pill" onclick="promptReaction('${m.id}')">+</button>
+                  <button class="reaction-pill" onclick="promptReaction('${safe(m.id)}')" aria-label="Add reaction">+</button>
                 </div>
               </div>
             `;
@@ -1694,7 +2038,7 @@ function sendChatMessage(e) {
   if (activeChatMode === 'dm' && activeDmUserId) {
     appState.directMessages = appState.directMessages || [];
     appState.directMessages.push({
-      id: 'dm-' + Date.now(),
+      id: uid('dm'),
       threadId: getDmThreadId(appState.currentUser, activeDmUserId),
       senderId: appState.currentUser,
       receiverId: activeDmUserId,
@@ -1704,7 +2048,7 @@ function sendChatMessage(e) {
     });
   } else {
     appState.messages.push({
-      id: 'm-' + Date.now(),
+      id: uid('m'),
       channelId: activeChannel,
       senderId: appState.currentUser,
       text,
@@ -1713,7 +2057,7 @@ function sendChatMessage(e) {
     });
   }
   saveLocalState();
-  renderView();
+  renderView(false);
   setTimeout(() => {
     const el = document.getElementById('chatInput');
     if (el) el.focus();
@@ -1727,13 +2071,17 @@ function reactToMessage(msgId, emoji) {
   m.reactions = m.reactions || {};
   m.reactions[emoji] = m.reactions[emoji] || [];
   const idx = m.reactions[emoji].indexOf(appState.currentUser);
+  let active = true;
   if (idx > -1) {
     m.reactions[emoji].splice(idx, 1);
     if (m.reactions[emoji].length === 0) delete m.reactions[emoji];
+    active = false;
   } else {
     m.reactions[emoji].push(appState.currentUser);
   }
+  m._reactionPatch = { emoji, active };
   saveLocalState();
+  delete m._reactionPatch;
   renderView();
 }
 
@@ -1775,25 +2123,25 @@ function viewMeetings() {
             <div class="card">
               <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:8px;">
                 <h3 style="font-size:16px; font-weight:800;">📹 ${safe(m.title)}</h3>
-                <span class="badge badge-tag">${m.date} · ${m.time}</span>
+                <span class="badge badge-tag">${formatDateIST(m.date)} · ${safe(m.time)} IST</span>
               </div>
               <p style="color:var(--text-muted); font-size:13px; margin-bottom:12px;">Agenda: ${safe(m.agenda || 'Team Review')}</p>
               
               <div style="background:var(--bg-surface); padding:10px; border-radius:var(--radius-sm); margin-bottom:14px; font-size:12px;">
                 <div style="display:flex; justify-content:space-between; margin-bottom:4px;">
                   <b>Attendance (${(m.attendees || []).length} present)</b>
-                  <button class="btn btn-sm ${hasAttended ? 'btn-success' : ''}" onclick="toggleAttendance('${m.id}')">
+                  <button class="btn btn-sm ${hasAttended ? 'btn-success' : ''}" onclick="toggleAttendance('${safe(m.id)}')">
                     ${hasAttended ? '✓ I Am Present' : 'Mark Present'}
                   </button>
                 </div>
                 <div style="color:var(--text-dim); font-size:11px;">
-                  ${(m.attendees || []).map(id => getUser(id).name).join(', ') || 'No attendees marked yet'}
+                  ${(m.attendees || []).map(id => safe(getUser(id).name)).join(', ') || 'No attendees marked yet'}
                 </div>
               </div>
 
               <div style="display:flex; gap:10px;">
-                <button class="btn btn-primary btn-sm" onclick="joinJitsi('${m.room}')">🚀 Join Video & Screen Share</button>
-                ${(m.hostId === appState.currentUser || isHostOrTeacher()) ? `<button class="btn btn-sm btn-danger" onclick="deleteMeeting('${m.id}')">Cancel</button>` : ''}
+                <button class="btn btn-primary btn-sm" onclick="joinJitsi('${safe(m.room)}')">🚀 Join Video & Screen Share</button>
+                ${(m.hostId === appState.currentUser || isHostOrTeacher()) ? `<button class="btn btn-sm btn-danger" onclick="deleteMeeting('${safe(m.id)}')">Cancel</button>` : ''}
               </div>
             </div>
           `;
@@ -1819,8 +2167,10 @@ function toggleAttendance(meetingId) {
 }
 
 function deleteMeeting(meetingId) {
+  const m = appState.meetings.find(x => x.id === meetingId);
+  if (!m || (m.hostId !== appState.currentUser && !isHostOrTeacher())) return;
   if (confirm('Cancel this meeting?')) {
-    appState.meetings = appState.meetings.filter(m => m.id !== meetingId);
+    appState.meetings = appState.meetings.filter(x => x.id !== meetingId);
     saveLocalState();
     renderView();
   }
@@ -1830,26 +2180,35 @@ function deleteMeeting(meetingId) {
    VIEW 7: CALENDAR & PLANNER
    ========================================================================== */
 function viewCalendar() {
+  const today = todayIST();
   const events = [];
-  appState.tasks.forEach(t => { if (t.due) events.push({ title: '📋 ' + t.title, date: t.due, type: 'Task' }); });
-  appState.meetings.forEach(m => { if (m.date) events.push({ title: '📹 ' + m.title, date: m.date, type: 'Meeting' }); });
+  appState.tasks.forEach(t => { if (t.due) events.push({ title: '📋 ' + t.title, date: t.due, type: 'Task', done: t.status === 'Completed' }); });
+  appState.meetings.forEach(m => { if (m.date) events.push({ title: '📹 ' + m.title + (m.time ? ' (' + m.time + ' IST)' : ''), date: m.date, type: 'Meeting' }); });
+  appState.projects.forEach(p => { if (p.deadline) events.push({ title: '🚀 ' + p.name + ' Deadline', date: p.deadline, type: 'Project' }); });
   events.sort((a, b) => a.date.localeCompare(b.date));
 
   return `
     <div style="display:grid; gap:20px;">
-      <h2 style="font-size:20px; font-weight:800;">Mission Calendar & Timeline</h2>
+      <div>
+        <h2 style="font-size:20px; font-weight:800;">Mission Calendar & Timeline</h2>
+        <p style="color:var(--text-muted); font-size:13px;">Today (IST): <b>${formatDateIST(today)}</b> · Tasks, meetings, and project deadlines.</p>
+      </div>
       <div class="card">
         <div style="display:flex; flex-direction:column; gap:10px;">
           ${events.length === 0 ? '<div style="color:var(--text-dim);">No scheduled dates or deadlines yet.</div>' :
-            events.map(ev => `
-              <div class="track-step-item">
-                <div style="display:flex; align-items:center; gap:10px;">
-                  <span class="badge ${ev.type === 'Meeting' ? 'badge-tag' : 'badge-med'}">${ev.type}</span>
+            events.map(ev => {
+              const isPast = ev.date < today;
+              const isToday = ev.date === today;
+              return `
+              <div class="track-step-item" style="opacity:${isPast && ev.done ? '0.6' : '1'};">
+                <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                  <span class="badge ${ev.type === 'Meeting' ? 'badge-tag' : ev.type === 'Project' ? 'badge-low' : 'badge-med'}">${ev.type}</span>
+                  ${isToday ? '<span class="badge badge-urgent">Today</span>' : (isPast && !ev.done ? '<span class="badge badge-high">Past</span>' : '')}
                   <span style="font-weight:600; font-size:14px;">${safe(ev.title)}</span>
                 </div>
-                <b style="font-family:var(--font-mono); font-size:13px; color:var(--accent);">${ev.date}</b>
+                <b style="font-family:var(--font-mono); font-size:13px; color:var(--accent);">${formatDateIST(ev.date)}</b>
               </div>
-            `).join('')
+            `;}).join('')
           }
         </div>
       </div>
@@ -1866,7 +2225,7 @@ function viewFiles() {
       <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
         <div>
           <h2 style="font-size:20px; font-weight:800;">Project File Manager</h2>
-          <p style="color:var(--text-muted); font-size:13px;">Upload and organize CAD files, sensor diagrams, research documents, and flight plans.</p>
+          <p style="color:var(--text-muted); font-size:13px;">Upload and organize CAD files (max 1.5 MB), Google Drive links, diagrams, and documents.</p>
         </div>
         <button class="btn btn-primary" onclick="openUploadFileModal()">+ Upload File</button>
       </div>
@@ -1875,19 +2234,20 @@ function viewFiles() {
         <div style="display:grid; gap:10px;">
           ${appState.files.map(f => {
             const uploader = getUser(f.uploadedBy);
-            const hasResource = Boolean(f.dataUrl || f.url);
+            const hasResource = Boolean(f.dataUrl || f.hasData || f.url);
+            const canDelete = f.uploadedBy === appState.currentUser || isHostOrTeacher();
             return `
               <div class="track-step-item">
                 <div style="display:flex; align-items:center; gap:12px;">
                   <span style="font-size:24px;">${f.url ? '🔗' : '📄'}</span>
                   <div>
                     <div style="font-weight:700; font-size:14px;">${safe(f.name)}</div>
-                    <small style="color:var(--text-dim);">${safe(f.size)} · Uploaded by ${uploader.name} on ${f.date} · <span class="badge badge-tag">${safe(f.category)}</span></small>
+                    <small style="color:var(--text-dim);">${safe(f.size)} · Uploaded by ${safe(uploader.name)} on ${formatDateIST(f.date)} · <span class="badge badge-tag">${safe(f.category)}</span></small>
                   </div>
                 </div>
                 <div style="display:flex; gap:8px;">
-                  <button class="btn btn-sm btn-primary" onclick="openOrDownloadFile('${f.id}')">${f.url ? 'Open Link' : (hasResource ? 'Download' : 'Preview Info')}</button>
-                  <button class="btn btn-sm btn-danger" onclick="deleteFile('${f.id}')">✕</button>
+                  <button class="btn btn-sm btn-primary" onclick="openOrDownloadFile('${safe(f.id)}')">${f.url ? 'Open Link' : (hasResource ? 'Download' : 'Preview Info')}</button>
+                  ${canDelete ? `<button class="btn btn-sm btn-danger" onclick="deleteFile('${safe(f.id)}')" aria-label="Delete file">✕</button>` : ''}
                 </div>
               </div>
             `;
@@ -1898,16 +2258,33 @@ function viewFiles() {
   `;
 }
 
-function openOrDownloadFile(fileId) {
+async function openOrDownloadFile(fileId) {
   const f = appState.files.find(x => x.id === fileId);
   if (!f) return;
   if (f.url) {
-    window.open(f.url, '_blank', 'noopener');
+    if (!/^https?:\/\//i.test(String(f.url))) {
+      alert('Blocked unsafe link protocol. Only http:// and https:// links are allowed.');
+      return;
+    }
+    window.open(f.url, '_blank', 'noopener,noreferrer');
     return;
   }
-  if (f.dataUrl) {
+  let dataUrl = f.dataUrl;
+  if (!dataUrl && f.hasData) {
+    try {
+      const res = await fetch('/api/files/' + encodeURIComponent(fileId), { headers: apiHeaders(false) });
+      if (res.ok) {
+        const json = await res.json();
+        dataUrl = json.file && json.file.dataUrl;
+      }
+    } catch (e) {
+      alert('Could not fetch file from server. Check your internet connection.');
+      return;
+    }
+  }
+  if (dataUrl) {
     const a = document.createElement('a');
-    a.href = f.dataUrl;
+    a.href = dataUrl;
     a.download = f.name || 'download';
     document.body.appendChild(a);
     a.click();
@@ -1918,8 +2295,10 @@ function openOrDownloadFile(fileId) {
 }
 
 function deleteFile(fileId) {
+  const f = appState.files.find(x => x.id === fileId);
+  if (!f || (f.uploadedBy !== appState.currentUser && !isHostOrTeacher())) return;
   if (confirm('Delete this file?')) {
-    appState.files = appState.files.filter(f => f.id !== fileId);
+    appState.files = appState.files.filter(x => x.id !== fileId);
     saveLocalState();
     renderView();
   }
@@ -1950,8 +2329,8 @@ function viewAnnouncements() {
                   <span class="badge badge-${a.priority.toLowerCase()}">${a.priority}</span>
                 </div>
                 <div style="display:flex; align-items:center; gap:8px;">
-                  <small style="color:var(--text-dim);">${new Date(a.ts).toLocaleString()}</small>
-                  ${isHostOrTeacher() ? `<button class="btn btn-sm btn-danger" onclick="deleteAnnouncement('${a.id}')" title="Delete Announcement">✕</button>` : ''}
+                  <small style="color:var(--text-dim);">${formatDateTimeIST(a.ts)}</small>
+                  ${isHostOrTeacher() ? `<button class="btn btn-sm btn-danger" onclick="deleteAnnouncement('${safe(a.id)}')" title="Delete Announcement" aria-label="Delete Announcement">✕</button>` : ''}
                 </div>
               </div>
               <p style="color:var(--text-muted); font-size:13px; line-height:1.5;">${safe(a.body)}</p>
@@ -1989,13 +2368,14 @@ function viewNotes() {
       <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:18px;">
         ${appState.notes.map(n => {
           const author = getUser(n.authorId);
+          const canDelete = n.authorId === appState.currentUser || isHostOrTeacher();
           return `
             <div class="card">
               <h3 style="font-size:15px; font-weight:700; margin-bottom:6px;">${safe(n.title)}</h3>
               <p style="color:var(--text-muted); font-size:13px; white-space:pre-wrap; margin-bottom:12px;">${safe(n.content)}</p>
               <div style="display:flex; justify-content:space-between; align-items:center; font-size:11px; color:var(--text-dim); border-top:1px solid var(--border); padding-top:8px;">
-                <span>Author: ${author.name} · ${n.date}</span>
-                <button class="btn btn-sm btn-danger" onclick="deleteNote('${n.id}')">✕</button>
+                <span>Author: ${safe(author.name)} · ${formatDateIST(n.date)}</span>
+                ${canDelete ? `<button class="btn btn-sm btn-danger" onclick="deleteNote('${safe(n.id)}')" aria-label="Delete note">✕</button>` : ''}
               </div>
             </div>
           `;
@@ -2006,8 +2386,10 @@ function viewNotes() {
 }
 
 function deleteNote(noteId) {
+  const n = appState.notes.find(x => x.id === noteId);
+  if (!n || (n.authorId !== appState.currentUser && !isHostOrTeacher())) return;
   if (confirm('Delete this note?')) {
-    appState.notes = appState.notes.filter(n => n.id !== noteId);
+    appState.notes = appState.notes.filter(x => x.id !== noteId);
     saveLocalState();
     renderView();
   }
@@ -2066,12 +2448,12 @@ function viewRankings() {
                 <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
                   ${canManageRanks ? `
                     <div style="display:flex; align-items:center; gap:4px;">
-                      <button class="btn btn-sm" onclick="moveMemberRank('${u.id}', -1)" ${i === 0 ? 'disabled style="opacity:0.4;cursor:not-allowed;"' : ''} title="Move Rank Up">▲</button>
-                      <button class="btn btn-sm" onclick="moveMemberRank('${u.id}', 1)" ${i === sorted.length - 1 ? 'disabled style="opacity:0.4;cursor:not-allowed;"' : ''} title="Move Rank Down">▼</button>
-                      <select onchange="setMemberRank('${u.id}', Number(this.value))" class="input-field" style="padding:4px 6px; font-size:11px; width:auto;" title="Set Exact Rank">
+                      <button class="btn btn-sm" onclick="moveMemberRank('${safe(u.id)}', -1)" ${i === 0 ? 'disabled style="opacity:0.4;cursor:not-allowed;"' : ''} title="Move Rank Up" aria-label="Move rank up">▲</button>
+                      <button class="btn btn-sm" onclick="moveMemberRank('${safe(u.id)}', 1)" ${i === sorted.length - 1 ? 'disabled style="opacity:0.4;cursor:not-allowed;"' : ''} title="Move Rank Down" aria-label="Move rank down">▼</button>
+                      <select onchange="setMemberRank('${safe(u.id)}', Number(this.value))" class="input-field" style="padding:4px 6px; font-size:11px; width:auto;" title="Set Exact Rank" aria-label="Set member rank">
                         ${sorted.map((_, idx) => `<option value="${idx + 1}" ${idx === i ? 'selected' : ''}>Rank #${idx + 1}</option>`).join('')}
                       </select>
-                      <button class="btn btn-sm" onclick="editMemberXP('${u.id}')" title="Edit XP Score">✏️ XP</button>
+                      <button class="btn btn-sm" onclick="editMemberXP('${safe(u.id)}')" title="Edit XP Score" aria-label="Edit member XP">✏️ XP</button>
                     </div>
                   ` : ''}
                   <div style="text-align:right; min-width:75px;">
@@ -2116,11 +2498,11 @@ function editMemberXP(userId) {
   if (!isHostOrTeacher()) return;
   const member = appState.roster.find(r => r.id === userId);
   if (!member) return;
-  const val = prompt(`Set XP score for ${member.name} (currently ${member.xp || 0} XP):`, member.xp || 0);
+  const val = prompt(`Set XP score for ${member.name} (0 to 999999, currently ${member.xp || 0} XP):`, member.xp || 0);
   if (val === null) return;
   const parsed = parseInt(val, 10);
-  if (isNaN(parsed)) {
-    alert('Please enter a valid number for XP.');
+  if (isNaN(parsed) || parsed < 0 || parsed > 999999) {
+    alert('Please enter a valid XP score between 0 and 999999.');
     return;
   }
   member.xp = parsed;
@@ -2197,12 +2579,12 @@ function viewAdmin() {
                 <span class="badge badge-tag">${u.role}</span>
               </div>
               <div style="display:flex; gap:8px;">
-                <select onchange="updateMemberRole('${u.id}', this.value)" style="padding:4px 8px; font-size:11px; background:var(--bg-surface); border:1px solid var(--border); border-radius:4px;">
+                <select onchange="updateMemberRole('${safe(u.id)}', this.value)" aria-label="Member role" style="padding:4px 8px; font-size:11px; background:var(--bg-surface); border:1px solid var(--border); border-radius:4px;">
                   <option value="Member" ${u.role === 'Member' ? 'selected' : ''}>Member</option>
                   <option value="Host" ${u.role === 'Host' ? 'selected' : ''}>Host</option>
                   <option value="Teacher" ${u.role === 'Teacher' ? 'selected' : ''}>Teacher</option>
                 </select>
-                ${u.id !== appState.currentUser ? `<button class="btn btn-sm btn-danger" onclick="removeMember('${u.id}')">Remove</button>` : ''}
+                ${u.id !== appState.currentUser ? `<button class="btn btn-sm btn-danger" onclick="removeMember('${safe(u.id)}')">Remove</button>` : ''}
               </div>
             </div>
           `).join('')}
@@ -2213,14 +2595,27 @@ function viewAdmin() {
 }
 
 function updateMemberRole(userId, newRole) {
+  if (!isHostOrTeacher()) return;
   const u = appState.roster.find(x => x.id === userId);
   if (!u) return;
+  const remainingAdmins = appState.roster.filter(m => m.id !== userId && (m.role === 'Host' || m.role === 'Teacher')).length;
+  if (newRole === 'Member' && remainingAdmins === 0) {
+    alert('Cannot demote the last Host or Teacher.');
+    renderView();
+    return;
+  }
   u.role = newRole;
   saveLocalState();
   renderView();
 }
 
 function removeMember(userId) {
+  if (!isHostOrTeacher()) return;
+  const remainingAdmins = appState.roster.filter(m => m.id !== userId && (m.role === 'Host' || m.role === 'Teacher')).length;
+  if (remainingAdmins === 0) {
+    alert('Cannot remove the last Host or Teacher.');
+    return;
+  }
   if (confirm('Remove this member from the team hub?')) {
     appState.roster = appState.roster.filter(u => u.id !== userId);
     saveLocalState();
@@ -2276,17 +2671,19 @@ function viewSync() {
         </div>
       </div>
 
-      <!-- Instant Offline Backup & Restore -->
+      <!-- Instant Offline Backup & Restore (Host/Teacher Only) -->
       <div class="card">
-        <h3 style="font-size:15px; margin-bottom:8px;">📦 Instant File Backup & Restore (Zero Config)</h3>
-        <p style="color:var(--text-muted); font-size:13px; margin-bottom:14px;">
-          Export your entire team workspace to a JSON file to share with teammates over WhatsApp/Discord, or restore an existing backup.
-        </p>
-        <div style="display:flex; gap:12px; flex-wrap:wrap;">
-          <button class="btn btn-primary" onclick="exportDataJSON()">📥 Export Complete Workspace (JSON)</button>
-          <button class="btn" onclick="document.getElementById('importFileInput').click()">📤 Restore from JSON File</button>
-          <input type="file" id="importFileInput" style="display:none;" onchange="importDataJSON(event)" accept=".json">
-        </div>
+        <h3 style="font-size:15px; margin-bottom:8px;">📦 Complete Workspace Backup & Restore</h3>
+        ${isHostOrTeacher() ? `
+          <p style="color:var(--text-muted); font-size:13px; margin-bottom:14px;">
+            Export the entire team workspace (including embedded files) to a JSON file, or restore a saved backup.
+          </p>
+          <div style="display:flex; gap:12px; flex-wrap:wrap;">
+            <button class="btn btn-primary" onclick="exportDataJSON()">📥 Export Complete Workspace (JSON)</button>
+            <button class="btn" onclick="document.getElementById('importFileInput').click()">📤 Restore from JSON File</button>
+            <input type="file" id="importFileInput" style="display:none;" onchange="importDataJSON(event)" accept=".json">
+          </div>
+        ` : `<p style="color:var(--text-muted); font-size:13px;">🔒 Full workspace backup & restore is restricted to the Host (Saachi) and Mentor (Jessica Mam).</p>`}
       </div>
 
       <!-- Firebase Realtime Database Sync -->
@@ -2307,24 +2704,36 @@ function viewSync() {
   `;
 }
 
-function exportDataJSON() {
-  const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(appState, null, 2));
+async function exportDataJSON() {
+  if (!isHostOrTeacher()) return;
+  let exportPayload = getSharedPayload();
+  try {
+    const res = await fetch('/api/state?backup=1', { headers: apiHeaders(false) });
+    if (res.ok) {
+      const json = await res.json();
+      if (json.data) exportPayload = json.data;
+    }
+  } catch {}
+  const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(exportPayload, null, 2));
   const downloadAnchor = document.createElement('a');
   downloadAnchor.setAttribute("href", dataStr);
-  downloadAnchor.setAttribute("download", "brahman_mission_hub_backup.json");
+  downloadAnchor.setAttribute("download", `brahman_backup_${todayIST()}.json`);
   document.body.appendChild(downloadAnchor);
   downloadAnchor.click();
   downloadAnchor.remove();
 }
 
 function importDataJSON(e) {
+  if (!isHostOrTeacher()) return;
   const file = e.target.files[0];
   if (!file) return;
   const reader = new FileReader();
   reader.onload = function(evt) {
     try {
-      const parsed = JSON.parse(evt.target.result);
-      if (parsed.roster && parsed.tasks) {
+      const raw = JSON.parse(evt.target.result);
+      const parsed = raw && raw.data && raw.data.roster ? raw.data : raw;
+      if (parsed && parsed.roster && parsed.tasks) {
+        if (!confirm('Restoring a backup will replace current workspace data for the whole team. Continue?')) return;
         SHARED_KEYS.forEach(k => {
           if (parsed[k] !== undefined) appState[k] = parsed[k];
         });
@@ -2367,6 +2776,7 @@ function openModal(html) {
 }
 function closeModal() {
   document.getElementById('modalBackdrop').classList.remove('active');
+  flushPendingRender();
 }
 
 // User Switcher Modal
@@ -2374,16 +2784,16 @@ function openSwitchUserModal() {
   openModal(`
     <div class="modal-header">
       <h3 style="font-size:18px; font-weight:800;">Switch Active Profile</h3>
-      <button class="btn btn-sm" onclick="closeModal()">✕</button>
+      <button class="btn btn-sm" onclick="closeModal()" aria-label="Close modal">✕</button>
     </div>
     <div style="display:grid; gap:8px;">
       ${appState.roster.map(u => `
-        <div class="track-step-item" style="cursor:pointer;" onclick="switchUser('${u.id}')">
+        <div class="track-step-item" style="cursor:pointer;" onclick="switchUser('${safe(u.id)}')">
           <div style="display:flex; align-items:center; gap:10px;">
             <span style="font-size:24px;">${u.avatar}</span>
             <div>
               <div style="font-weight:700;">${safe(u.name)}</div>
-              <small style="color:var(--text-muted);">${u.role} · ${u.bio || ''}</small>
+              <small style="color:var(--text-muted);">${safe(u.role)} · ${safe(u.bio || '')}</small>
             </div>
           </div>
           ${u.id === appState.currentUser ? '<span class="badge badge-low">Active</span>' : ''}
@@ -2395,9 +2805,15 @@ function openSwitchUserModal() {
 
 function switchUser(userId) {
   appState.currentUser = userId;
+  activeChatMode = 'channel';
+  activeDmUserId = null;
+  activeTrackFilter = null;
+  lastSyncedSnapshot = '';
+  syncVersion = 0;
   saveLocalPrefs();
   closeModal();
   renderView();
+  syncFromCloud(true);
 }
 
 // Create TrackSheet Modal
@@ -2405,7 +2821,7 @@ function openCreateTrackSheetModal() {
   openModal(`
     <div class="modal-header">
       <h3 style="font-size:18px; font-weight:800;">Design Individual TrackSheet</h3>
-      <button class="btn btn-sm" onclick="closeModal()">✕</button>
+      <button class="btn btn-sm" onclick="closeModal()" aria-label="Close modal">✕</button>
     </div>
     <form onsubmit="handleCreateTrackSheet(event)">
       <div class="field-group">
@@ -2415,7 +2831,7 @@ function openCreateTrackSheetModal() {
       <div class="field-group">
         <label>Target Project</label>
         <select id="tsProject" class="input-field">
-          ${appState.projects.map(p => `<option value="${p.id}">${p.name}</option>`).join('')}
+          ${appState.projects.map(p => `<option value="${safe(p.id)}">${safe(p.name)}</option>`).join('')}
         </select>
       </div>
       <div class="field-group">
@@ -2433,26 +2849,30 @@ function openCreateTrackSheetModal() {
 
 function handleCreateTrackSheet(e) {
   e.preventDefault();
+  if (e.target.dataset.submitting) return;
+  e.target.dataset.submitting = '1';
+
   const title = document.getElementById('tsTitle').value.trim();
   const projectId = document.getElementById('tsProject').value;
   const goal = document.getElementById('tsGoal').value.trim();
   const rawSteps = document.getElementById('tsSteps').value.trim();
 
   const steps = rawSteps.split('\n').filter(s => s.trim().length > 0).map((st, i) => ({
-    id: 's-' + Date.now() + '-' + i,
+    id: uid('s') + '-' + i,
     title: st.trim(),
     phase: st.includes(':') ? st.split(':')[0].trim() : 'Phase 1',
     covered: false,
-    notes: ''
+    notes: '',
+    _ts: Date.now()
   }));
 
   const newSheet = {
-    id: 'ts-' + Date.now(),
+    id: uid('ts'),
     ownerId: appState.currentUser,
     title,
     projectId,
     goal,
-    steps: steps.length > 0 ? steps : [{ id: 's-1', title: 'Phase 1: Initial research', phase: 'Phase 1', covered: false, notes: '' }]
+    steps: steps.length > 0 ? steps : [{ id: uid('s'), title: 'Phase 1: Initial research', phase: 'Phase 1', covered: false, notes: '', _ts: Date.now() }]
   };
 
   appState.tracksheets.unshift(newSheet);
@@ -2466,9 +2886,9 @@ function openAddStepModal(sheetId) {
   openModal(`
     <div class="modal-header">
       <h3 style="font-size:18px; font-weight:800;">Add Micro-Step</h3>
-      <button class="btn btn-sm" onclick="closeModal()">✕</button>
+      <button class="btn btn-sm" onclick="closeModal()" aria-label="Close modal">✕</button>
     </div>
-    <form onsubmit="handleAddStep(event, '${sheetId}')">
+    <form onsubmit="handleAddStep(event, '${safe(sheetId)}')">
       <div class="field-group">
         <label>Phase / Milestone Name</label>
         <input id="stepPhase" class="input-field" placeholder="e.g. Phase 2: Fabrication" required>
@@ -2488,19 +2908,22 @@ function openAddStepModal(sheetId) {
 
 function handleAddStep(e, sheetId) {
   e.preventDefault();
+  if (e.target.dataset.submitting) return;
   const sheet = appState.tracksheets.find(s => s.id === sheetId);
   if (!sheet) return;
+  e.target.dataset.submitting = '1';
 
   const title = document.getElementById('stepTitle').value.trim();
   const phase = document.getElementById('stepPhase').value.trim();
   const notes = document.getElementById('stepNotes').value.trim();
 
   sheet.steps.push({
-    id: 's-' + Date.now(),
+    id: uid('s'),
     title,
     phase,
     covered: false,
-    notes
+    notes,
+    _ts: Date.now()
   });
 
   saveLocalState();
@@ -2513,7 +2936,7 @@ function openCreateTaskModal() {
   openModal(`
     <div class="modal-header">
       <h3 style="font-size:18px; font-weight:800;">Create Task & Subtasks</h3>
-      <button class="btn btn-sm" onclick="closeModal()">✕</button>
+      <button class="btn btn-sm" onclick="closeModal()" aria-label="Close modal">✕</button>
     </div>
     <form onsubmit="handleCreateTask(event)">
       <div class="field-group">
@@ -2528,13 +2951,13 @@ function openCreateTaskModal() {
         <div class="field-group">
           <label>Assignee</label>
           <select id="taskAssignee" class="input-field">
-            ${appState.roster.map(u => `<option value="${u.id}">${u.name} (${u.role})</option>`).join('')}
+            ${appState.roster.map(u => `<option value="${safe(u.id)}">${safe(u.name)} (${safe(u.role)})</option>`).join('')}
           </select>
         </div>
         <div class="field-group">
           <label>Project</label>
           <select id="taskProject" class="input-field">
-            ${appState.projects.map(p => `<option value="${p.id}">${p.name}</option>`).join('')}
+            ${appState.projects.map(p => `<option value="${safe(p.id)}">${safe(p.name)}</option>`).join('')}
           </select>
         </div>
       </div>
@@ -2563,6 +2986,9 @@ function openCreateTaskModal() {
 
 function handleCreateTask(e) {
   e.preventDefault();
+  if (e.target.dataset.submitting) return;
+  e.target.dataset.submitting = '1';
+
   const title = document.getElementById('taskTitle').value.trim();
   const description = document.getElementById('taskDesc').value.trim();
   const assignee = document.getElementById('taskAssignee').value;
@@ -2572,13 +2998,14 @@ function handleCreateTask(e) {
   const rawSubs = document.getElementById('taskSubtasks').value.trim();
 
   const subtasks = rawSubs.split('\n').filter(s => s.trim().length > 0).map((st, i) => ({
-    id: 'st-' + Date.now() + '-' + i,
+    id: uid('st') + '-' + i,
     title: st.trim(),
-    done: false
+    done: false,
+    _ts: Date.now()
   }));
 
   const newTask = {
-    id: 't-' + Date.now(),
+    id: uid('t'),
     title,
     description,
     assignee,
@@ -2592,7 +3019,7 @@ function handleCreateTask(e) {
 
   appState.tasks.unshift(newTask);
   if (assignee !== appState.currentUser) {
-    pushNotification('📋 New Task Assigned', `${me().name} assigned "${title}" to you${due ? ' (Due ' + due + ')' : ''}.`, assignee);
+    pushNotification('📋 New Task Assigned', `${me().name} assigned "${title}" to you${due ? ' (Due ' + formatDateIST(due) + ')' : ''}.`, assignee);
   }
   saveLocalState();
   closeModal();
@@ -2604,7 +3031,7 @@ function openCreateMeetingModal() {
   openModal(`
     <div class="modal-header">
       <h3 style="font-size:18px; font-weight:800;">Schedule Video Meeting</h3>
-      <button class="btn btn-sm" onclick="closeModal()">✕</button>
+      <button class="btn btn-sm" onclick="closeModal()" aria-label="Close modal">✕</button>
     </div>
     <form onsubmit="handleCreateMeeting(event)">
       <div class="field-group">
@@ -2617,7 +3044,7 @@ function openCreateMeetingModal() {
           <input type="date" id="mtgDate" class="input-field" required>
         </div>
         <div class="field-group">
-          <label>Time</label>
+          <label>Time (IST)</label>
           <input type="time" id="mtgTime" class="input-field" required>
         </div>
       </div>
@@ -2632,19 +3059,22 @@ function openCreateMeetingModal() {
 
 function handleCreateMeeting(e) {
   e.preventDefault();
+  if (e.target.dataset.submitting) return;
+  e.target.dataset.submitting = '1';
+
   const title = document.getElementById('mtgTitle').value.trim();
   const date = document.getElementById('mtgDate').value;
   const time = document.getElementById('mtgTime').value;
   const agenda = document.getElementById('mtgAgenda').value.trim();
 
   const meeting = {
-    id: 'mtg-' + Date.now(),
+    id: uid('mtg'),
     title,
     date,
     time,
     agenda,
     hostId: appState.currentUser,
-    room: 'BRAHMAN-' + Date.now(),
+    room: createRandomRoom(),
     attendees: [appState.currentUser]
   };
 
@@ -2659,7 +3089,7 @@ function openCreateAnnouncementModal() {
   openModal(`
     <div class="modal-header">
       <h3 style="font-size:18px; font-weight:800;">Post Team Announcement</h3>
-      <button class="btn btn-sm" onclick="closeModal()">✕</button>
+      <button class="btn btn-sm" onclick="closeModal()" aria-label="Close modal">✕</button>
     </div>
     <form onsubmit="handleCreateAnnouncement(event)">
       <div class="field-group">
@@ -2685,12 +3115,15 @@ function openCreateAnnouncementModal() {
 
 function handleCreateAnnouncement(e) {
   e.preventDefault();
+  if (e.target.dataset.submitting) return;
+  e.target.dataset.submitting = '1';
+
   const title = document.getElementById('annTitle').value.trim();
   const priority = document.getElementById('annPriority').value;
   const body = document.getElementById('annBody').value.trim();
 
   const ann = {
-    id: 'ann-' + Date.now(),
+    id: uid('ann'),
     title,
     priority,
     body,
@@ -2710,7 +3143,7 @@ function openCreateProjectModal() {
   openModal(`
     <div class="modal-header">
       <h3 style="font-size:18px; font-weight:800;">New Mission Project</h3>
-      <button class="btn btn-sm" onclick="closeModal()">✕</button>
+      <button class="btn btn-sm" onclick="closeModal()" aria-label="Close modal">✕</button>
     </div>
     <form onsubmit="handleCreateProject(event)">
       <div class="field-group">
@@ -2725,7 +3158,7 @@ function openCreateProjectModal() {
         <div class="field-group">
           <label>Project Lead</label>
           <select id="projLead" class="input-field">
-            ${appState.roster.map(u => `<option value="${u.id}">${u.name}</option>`).join('')}
+            ${appState.roster.map(u => `<option value="${safe(u.id)}">${safe(u.name)}</option>`).join('')}
           </select>
         </div>
         <div class="field-group">
@@ -2740,13 +3173,16 @@ function openCreateProjectModal() {
 
 function handleCreateProject(e) {
   e.preventDefault();
+  if (e.target.dataset.submitting) return;
+  e.target.dataset.submitting = '1';
+
   const name = document.getElementById('projName').value.trim();
   const description = document.getElementById('projDesc').value.trim();
   const lead = document.getElementById('projLead').value;
   const deadline = document.getElementById('projDue').value;
 
   appState.projects.push({
-    id: 'proj-' + Date.now(),
+    id: uid('proj'),
     name,
     description,
     lead,
@@ -2764,7 +3200,7 @@ function openUploadFileModal() {
   openModal(`
     <div class="modal-header">
       <h3 style="font-size:18px; font-weight:800;">Share File or Cloud Link</h3>
-      <button class="btn btn-sm" onclick="closeModal()">✕</button>
+      <button class="btn btn-sm" onclick="closeModal()" aria-label="Close modal">✕</button>
     </div>
     <form onsubmit="handleUploadFile(event)">
       <div class="field-group">
@@ -2795,28 +3231,37 @@ function openUploadFileModal() {
 
 function handleUploadFile(e) {
   e.preventDefault();
+  if (e.target.dataset.submitting) return;
+
   const name = document.getElementById('fName').value.trim();
   const category = document.getElementById('fCat').value;
   const url = document.getElementById('fUrl').value.trim();
   const fileInput = document.getElementById('fFile');
   const file = fileInput.files[0];
 
+  if (url && !/^https?:\/\//i.test(url)) {
+    alert('Cloud link must start with https:// or http://');
+    return;
+  }
+
   if (file) {
     if (file.size > 1.5 * 1024 * 1024) {
       alert('File is larger than 1.5 MB. Please upload it to Google Drive and paste the link above instead!');
       return;
     }
+    e.target.dataset.submitting = '1';
     const reader = new FileReader();
     reader.onload = function(evt) {
       appState.files.unshift({
-        id: 'f-' + Date.now(),
+        id: uid('f'),
         name: name || file.name,
         category,
         size: (file.size / 1024).toFixed(1) + ' KB',
         type: file.type || 'application/octet-stream',
         dataUrl: evt.target.result,
+        hasData: true,
         uploadedBy: appState.currentUser,
-        date: new Date().toISOString().split('T')[0]
+        date: todayIST()
       });
       saveLocalState();
       closeModal();
@@ -2826,15 +3271,16 @@ function handleUploadFile(e) {
     return;
   }
 
+  e.target.dataset.submitting = '1';
   appState.files.unshift({
-    id: 'f-' + Date.now(),
+    id: uid('f'),
     name,
     category,
     size: url ? 'Cloud Link' : 'Note',
     url: url || null,
     type: 'link',
     uploadedBy: appState.currentUser,
-    date: new Date().toISOString().split('T')[0]
+    date: todayIST()
   });
 
   saveLocalState();
@@ -2847,7 +3293,7 @@ function openCreateNoteModal() {
   openModal(`
     <div class="modal-header">
       <h3 style="font-size:18px; font-weight:800;">Add Knowledge Note</h3>
-      <button class="btn btn-sm" onclick="closeModal()">✕</button>
+      <button class="btn btn-sm" onclick="closeModal()" aria-label="Close modal">✕</button>
     </div>
     <form onsubmit="handleCreateNote(event)">
       <div class="field-group">
@@ -2865,16 +3311,19 @@ function openCreateNoteModal() {
 
 function handleCreateNote(e) {
   e.preventDefault();
+  if (e.target.dataset.submitting) return;
+  e.target.dataset.submitting = '1';
+
   const title = document.getElementById('nTitle').value.trim();
   const content = document.getElementById('nBody').value.trim();
 
   appState.notes.unshift({
-    id: 'n-' + Date.now(),
+    id: uid('n'),
     title,
     content,
     authorId: appState.currentUser,
     shared: true,
-    date: new Date().toISOString().split('T')[0]
+    date: todayIST()
   });
 
   saveLocalState();
@@ -2887,7 +3336,7 @@ function openAddMemberModal() {
   openModal(`
     <div class="modal-header">
       <h3 style="font-size:18px; font-weight:800;">Add New Team Member</h3>
-      <button class="btn btn-sm" onclick="closeModal()">✕</button>
+      <button class="btn btn-sm" onclick="closeModal()" aria-label="Close modal">✕</button>
     </div>
     <form onsubmit="handleAddMember(event)">
       <div class="field-group">
@@ -2913,11 +3362,22 @@ function openAddMemberModal() {
 
 function handleAddMember(e) {
   e.preventDefault();
+  if (e.target.dataset.submitting) return;
+
   const name = document.getElementById('memName').value.trim();
   const role = document.getElementById('memRole').value;
   const bio = document.getElementById('memBio').value.trim();
 
-  const id = name.toLowerCase().replace(/\s+/g, '_') + '_' + Math.floor(Math.random() * 100);
+  if (!name) return;
+  const exists = appState.roster.some(u => u.name.trim().toLowerCase() === name.toLowerCase());
+  if (exists) {
+    alert(`A team member named "${name}" already exists!`);
+    return;
+  }
+
+  e.target.dataset.submitting = '1';
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 24) || 'member';
+  const id = slug + '_' + Math.random().toString(36).slice(2, 6);
   appState.roster.push({
     id,
     name,
@@ -2936,7 +3396,7 @@ function handleAddMember(e) {
 function pushNotification(title, body, forUser = 'all') {
   appState.notifications = appState.notifications || [];
   appState.notifications.unshift({
-    id: 'notif-' + Date.now() + '-' + Math.random().toString(16).slice(2, 6),
+    id: uid('notif'),
     title,
     body,
     ts: Date.now(),
@@ -2969,7 +3429,7 @@ function renderNotificationsList() {
     <div style="background:var(--bg-surface-2); padding:10px; border-radius:6px; font-size:12px;">
       <b>${safe(n.title)}</b>
       <p style="color:var(--text-muted); margin:2px 0;">${safe(n.body)}</p>
-      <small style="color:var(--text-dim); font-size:10px;">${new Date(n.ts).toLocaleTimeString()}</small>
+      <small style="color:var(--text-dim); font-size:10px;">${formatDateTimeIST(n.ts)}</small>
     </div>
   `).join('');
 }
@@ -2996,8 +3456,39 @@ function toggleSidebar() {
 }
 
 /* ==========================================================================
-   INITIALIZATION
+   GLOBAL LISTENERS & INITIALIZATION
    ========================================================================== */
+document.getElementById('modalBackdrop').addEventListener('click', (e) => {
+  if (e.target === e.currentTarget) closeModal();
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    closeModal();
+    const d = document.getElementById('notifDrawer');
+    if (d) d.style.display = 'none';
+    document.getElementById('sidebar')?.classList.remove('open');
+  }
+});
+
+document.addEventListener('click', (e) => {
+  const d = document.getElementById('notifDrawer');
+  const bell = document.getElementById('notifBellBtn');
+  if (d && d.style.display === 'block' && !d.contains(e.target) && (!bell || !bell.contains(e.target))) {
+    d.style.display = 'none';
+  }
+});
+
+document.addEventListener('focusout', () => {
+  setTimeout(flushPendingRender, 60);
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    syncFromCloud(false);
+  }
+});
+
 async function boot() {
   loadLocalState();
   document.documentElement.setAttribute('data-theme', appState.theme.mode || 'dark');
@@ -3006,8 +3497,9 @@ async function boot() {
   initialSyncPromise = syncFromCloud(true);
   await initialSyncPromise;
   initialSyncPromise = null;
-  // Poll for live team changes every 5 seconds if running on Vercel/Render/Server
-  setInterval(() => syncFromCloud(false), 5000);
+  setInterval(() => {
+    if (!document.hidden) syncFromCloud(false);
+  }, 5000);
 }
 
 boot();
