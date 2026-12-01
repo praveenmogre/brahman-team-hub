@@ -16,3 +16,8 @@ All fixes were committed cleanly on `fix/prelaunch-bugs` without touching `maste
 
 3. **`c67f7fd` — `test: add API, 12-user concurrency, and Chrome/Edge mobile+desktop e2e test suites`**
    - Added `npm test` script in `package.json`, gitignored `backups/`, `brahman-team-hub/`, and `.tmp*` in `.gitignore`, and created `tests/api.test.js`, `tests/concurrency.test.js`, and `tests/e2e.test.js`.
+
+4. **Hotfix (`BUG-21` & `BUG-22`) — Legacy MongoDB Version CAS & Profile-Switch Sync Isolation**
+   - Updated `lib/hubBackend.js` (`MAX_CAS_RETRIES = 15`, legacy unversioned document `$or: [{ version: { $exists: false } }, { version: null }]` filter upgrading to `version: 2`, and safe handling of concurrent `_reactionPatch` / `_attendancePatch` when target item was just deleted).
+   - Updated `index.html` (and `bhramaan team hub code.txt`) with `sanitizeClientOpsForActor`, `userSwitchSeq` + clean state isolation in `switchUser`, `syncFromCloud(true)` bypass of `isPolling`, persistent `_reactionPatch` / `_attendancePatch` until sync completion, and automatic rebase + backoff retry on `409`/5xx responses.
+   - Added regression tests in `tests/concurrency.test.js` and `tests/e2e.test.js` (`10/10` passing).

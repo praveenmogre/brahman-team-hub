@@ -215,3 +215,100 @@ test('12 concurrent users sending chats, reactions, tasks, and polling lose zero
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test('Legacy MongoDB document without version field upgrades cleanly without 409 and notifies polling clients', async () => {
+  const legacyDoc = {
+    id: 'main_hub',
+    // No version field (simulates pre-CAS production MongoDB document)
+    state: {
+      roster: USERS,
+      projects: [{ id: 'proj-nasa', name: 'NASA', lead: 'saachi', deadline: '2027-01-15', status: 'In Progress' }],
+      tasks: [],
+      tracksheets: [],
+      channels: [{ id: 'general', name: 'general-mission', desc: 'Main' }],
+      messages: [],
+      directMessages: [],
+      meetings: [],
+      announcements: [],
+      files: [],
+      notes: [],
+      notifications: []
+    }
+  };
+
+  function matchesVersionFilter(filter, doc) {
+    if (filter.id !== doc.id) return false;
+    if (Object.prototype.hasOwnProperty.call(filter, 'version')) {
+      return doc.version === filter.version;
+    }
+    if (Array.isArray(filter.$or)) {
+      return filter.$or.some(cond => {
+        if (cond.version && cond.version.$exists === false) return doc.version === undefined;
+        if (Object.prototype.hasOwnProperty.call(cond, 'version')) return doc.version === cond.version;
+        return false;
+      });
+    }
+    return true;
+  }
+
+  const mockCol = {
+    async findOne(query, opts) {
+      if (opts && opts.projection && opts.projection.version === 1) {
+        const out = { _id: '1' };
+        if (legacyDoc.version !== undefined) out.version = legacyDoc.version;
+        return out;
+      }
+      return JSON.parse(JSON.stringify(legacyDoc));
+    },
+    async updateOne(filter, update) {
+      if (!matchesVersionFilter(filter, legacyDoc)) {
+        return { matchedCount: 0, modifiedCount: 0 };
+      }
+      if (update.$set) {
+        Object.assign(legacyDoc, JSON.parse(JSON.stringify(update.$set)));
+      }
+      return { matchedCount: 1, modifiedCount: 1 };
+    }
+  };
+
+  backend._setMockCollection(mockCol);
+  try {
+    // Initial poll sees version: 1 even though doc.version is missing
+    const initPoll = await backend.getStateHandler({ actorId: 'saachi' });
+    assert.equal(initPoll.status, 200);
+    assert.equal(initPoll.body.version, 1);
+
+    // Arushi creates a meeting -> must succeed (200) and upgrade doc.version to 2 (not 409)
+    const createRes = await backend.mutateWithRetry({
+      actorId: 'arushi',
+      ops: {
+        meetings: {
+          upserts: [{
+            id: 'mtg-demo',
+            title: 'demo meeting',
+            date: '2026-12-02',
+            time: '07:30',
+            agenda: 'demo',
+            hostId: 'arushi',
+            room: 'BrahmanHub-DemoRoom123',
+            attendees: ['arushi']
+          }],
+          deletes: []
+        }
+      }
+    });
+    assert.equal(createRes.status, 200);
+    assert.equal(createRes.body.version, 2);
+    assert.equal(legacyDoc.version, 2);
+    assert.equal(createRes.body.data.meetings.some(m => m.id === 'mtg-demo'), true);
+
+    // Client polling with sinceVersion=1 must immediately receive the new meeting
+    const nextPoll = await backend.getStateHandler({ actorId: 'saachi', sinceVersion: 1 });
+    assert.equal(nextPoll.status, 200);
+    assert.notEqual(nextPoll.body.unchanged, true);
+    assert.equal(nextPoll.body.version, 2);
+    assert.equal(nextPoll.body.data.meetings.some(m => m.title === 'demo meeting'), true);
+  } finally {
+    backend._setMockCollection(null);
+  }
+});

@@ -58,6 +58,8 @@ async function launchCdpBrowser(binPath) {
   const pending = new Map();
   const consoleErrors = [];
   const pageErrors = [];
+  const dialogMessages = [];
+  const apiStatusErrors = [];
 
   ws.addEventListener('message', (ev) => {
     const msg = JSON.parse(ev.data);
@@ -70,6 +72,11 @@ async function launchCdpBrowser(binPath) {
       consoleErrors.push(msg.params.args.map(a => a.value || a.description).join(' '));
     } else if (msg.method === 'Runtime.exceptionThrown') {
       pageErrors.push(msg.params.exceptionDetails.text);
+    } else if (msg.method === 'Network.responseReceived' && msg.params?.response?.url?.includes('/api/state')) {
+      const st = msg.params.response.status;
+      if (st === 403 || st === 409 || st >= 500) {
+        apiStatusErrors.push(st);
+      }
     }
   });
 
@@ -89,6 +96,7 @@ async function launchCdpBrowser(binPath) {
   ws.addEventListener('message', (ev) => {
     const msg = JSON.parse(ev.data);
     if (msg.method === 'Page.javascriptDialogOpening') {
+      if (msg.params?.type === 'alert') dialogMessages.push(msg.params.message || '');
       send('Page.handleJavaScriptDialog', { accept: true, promptText: 'E2E Verified' }).catch(() => {});
     }
   });
@@ -108,7 +116,7 @@ async function launchCdpBrowser(binPath) {
     try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch {}
   }
 
-  return { send, evalJS, close, consoleErrors, pageErrors };
+  return { send, evalJS, close, consoleErrors, pageErrors, dialogMessages, apiStatusErrors };
 }
 
 test('E2E Chrome & Edge: Chat consecutive sends, Mentor ranks, RBAC UI, Themes, Mobile, Slow 3G & Offline', async () => {
@@ -256,6 +264,27 @@ test('E2E Chrome & Edge: Chat consecutive sends, Mentor ranks, RBAC UI, Themes, 
     await new Promise(r => setTimeout(r, 150));
     const dmHeader = await chrome.evalJS(`document.querySelector('.chat-main b')?.textContent || ''`);
     assert.ok(dmHeader.includes('Jessica Mam'), `Expected DM chat with Jessica Mam, got: ${dmHeader}`);
+
+    // 6c. Regression BUG-21/22: Switching user with unsent message -> scheduling meeting as Arushi must never trigger 403/409 or lose meeting
+    await chrome.evalJS(`
+      switchUser('saachi');
+      appState.messages.push({ id: 'm-unsent-saachi', channelId: 'general', senderId: 'saachi', text: 'Unsent draft before switch', ts: Date.now(), reactions: {} });
+      switchUser('arushi');
+      navigate('meetings');
+      openCreateMeetingModal();
+      document.getElementById('mtgTitle').value = 'demo meeting';
+      document.getElementById('mtgDate').value = '2026-12-02';
+      document.getElementById('mtgTime').value = '07:30';
+      document.getElementById('mtgAgenda').value = 'demo';
+      document.querySelector('#modalContent form').requestSubmit();
+    `);
+    await new Promise(r => setTimeout(r, 700));
+    await chrome.evalJS(`syncFromCloud(true)`);
+    await new Promise(r => setTimeout(r, 200));
+    const meetingPersisted = await chrome.evalJS(`document.getElementById('contentArea').innerHTML.includes('demo meeting') && appState.meetings.some(m => m.title === 'demo meeting')`);
+    assert.equal(meetingPersisted, true, 'Meeting created after profile switch must persist across cloud sync');
+    assert.deepEqual(chrome.dialogMessages, [], 'Unexpected alert dialogs: ' + chrome.dialogMessages.join('; '));
+    assert.deepEqual(chrome.apiStatusErrors, [], 'Unexpected 403/409/5xx API errors: ' + chrome.apiStatusErrors.join(', '));
 
     // 7. Offline simulation via CDP -> shows Offline status in topbar without crashing
     await chrome.send('Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 });

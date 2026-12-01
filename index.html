@@ -725,6 +725,9 @@ let syncQueued = false;
 let syncForceFullQueued = false;
 let isPolling = false;
 let pendingRender = false;
+let userSwitchSeq = 0;
+let conflictRetryCount = 0;
+let conflictRetryTimer = null;
 
 const SHARED_KEYS = [
   'roster', 'projects', 'tasks', 'tracksheets', 'channels',
@@ -798,8 +801,8 @@ function setSyncPill(text, cls = 'badge-tag') {
   }
 }
 
-function apiHeaders(includeJson = false) {
-  const h = { 'X-Actor-Id': appState.currentUser };
+function apiHeaders(includeJson = false, actorOverride = null) {
+  const h = { 'X-Actor-Id': actorOverride || appState.currentUser };
   if (includeJson) h['Content-Type'] = 'application/json';
   return h;
 }
@@ -827,6 +830,63 @@ function computeDeltaOps(prev, curr) {
       ops[k] = { upserts, deletes };
     }
   });
+  return ops;
+}
+
+function sanitizeClientOpsForActor(ops, prevState, actorId) {
+  if (!ops || typeof ops !== 'object') return {};
+  const actor = (appState.roster || []).find(u => u && u.id === actorId) || null;
+  const privileged = Boolean(actor && (actor.role === 'Host' || actor.role === 'Teacher'));
+
+  for (const key of Object.keys(ops)) {
+    const delta = ops[key];
+    const prevArr = Array.isArray(prevState && prevState[key]) ? prevState[key] : [];
+    const prevById = new Map(prevArr.filter(Boolean).map(x => [x.id, x]));
+
+    if (Array.isArray(delta.deletes)) {
+      delta.deletes = delta.deletes.filter(delId => {
+        if (privileged) return true;
+        const existing = prevById.get(delId);
+        if (!existing) return true;
+        if (key === 'announcements' || key === 'projects' || key === 'roster' || key === 'channels') return false;
+        if (key === 'tracksheets') return existing.ownerId === actorId;
+        if (key === 'tasks') return existing.createdBy === actorId || existing.assignee === actorId;
+        if (key === 'messages' || key === 'directMessages') return existing.senderId === actorId;
+        if (key === 'files') return existing.uploadedBy === actorId;
+        if (key === 'notes') return existing.authorId === actorId;
+        if (key === 'meetings') return existing.hostId === actorId;
+        return true;
+      });
+    }
+
+    if (Array.isArray(delta.upserts)) {
+      delta.upserts = delta.upserts.filter(item => {
+        if (!item || !item.id) return false;
+        const existing = prevById.get(item.id);
+        if (key === 'messages' || key === 'directMessages') {
+          if (!existing && !item._reactionPatch && item.senderId !== actorId) return false;
+          if (existing && !privileged && item.text !== existing.text && existing.senderId !== actorId) return false;
+          return true;
+        }
+        if (privileged) return true;
+        if (key === 'announcements' || key === 'roster' || key === 'channels') return false;
+        if (key === 'projects' && existing) return false;
+        if (key === 'tracksheets') return item.ownerId === actorId;
+        if (key === 'tasks') return existing ? (existing.createdBy === actorId || existing.assignee === actorId) : item.createdBy === actorId;
+        if (key === 'files') return existing ? existing.uploadedBy === actorId : item.uploadedBy === actorId;
+        if (key === 'notes') return existing ? existing.authorId === actorId : item.authorId === actorId;
+        if (key === 'meetings') {
+          if (item._attendancePatch) return true;
+          return existing ? existing.hostId === actorId : item.hostId === actorId;
+        }
+        return true;
+      });
+    }
+
+    if ((!delta.upserts || delta.upserts.length === 0) && (!delta.deletes || delta.deletes.length === 0)) {
+      delete ops[key];
+    }
+  }
   return ops;
 }
 
@@ -900,12 +960,14 @@ async function flushCloudSync() {
 
   try {
     if (initialSyncPromise) await initialSyncPromise;
+    const actorAtSync = appState.currentUser;
+    const seqAtSync = userSwitchSeq;
     const sentState = getSharedPayload();
     let reqBody;
     if (forceFull || !lastCloudState) {
       reqBody = { fullState: sentState };
     } else {
-      const ops = computeDeltaOps(lastCloudState, sentState);
+      const ops = sanitizeClientOpsForActor(computeDeltaOps(lastCloudState, sentState), lastCloudState, actorAtSync);
       if (Object.keys(ops).length === 0) return;
       reqBody = { ops };
     }
@@ -914,15 +976,30 @@ async function flushCloudSync() {
     const timer = controller ? setTimeout(() => controller.abort(), 10000) : null;
     const res = await fetch('/api/state', {
       method: 'POST',
-      headers: apiHeaders(true),
+      headers: apiHeaders(true, actorAtSync),
       body: JSON.stringify(reqBody),
       signal: controller ? controller.signal : undefined
     });
     if (timer) clearTimeout(timer);
 
+    if (seqAtSync !== userSwitchSeq || appState.currentUser !== actorAtSync) {
+      return;
+    }
+
     if (!res.ok) {
       const errJson = await res.json().catch(() => ({}));
       const msg = errJson.error || `Sync failed (${res.status})`;
+      if (res.status === 409 || res.status >= 500) {
+        cloudSyncStatus = '🟡 Retrying sync...';
+        setSyncPill('🟡 Retrying sync...', 'badge-med');
+        await syncFromCloud(true);
+        if (conflictRetryCount < 4) {
+          conflictRetryCount++;
+          if (conflictRetryTimer) clearTimeout(conflictRetryTimer);
+          conflictRetryTimer = setTimeout(() => syncToCloud(), 400 * conflictRetryCount);
+        }
+        return;
+      }
       cloudSyncStatus = '🔴 ' + msg;
       setSyncPill('🔴 Sync error', 'badge-high');
       if (res.status === 400 || res.status === 403 || res.status === 413) {
@@ -937,6 +1014,7 @@ async function flushCloudSync() {
       return;
     }
 
+    conflictRetryCount = 0;
     const json = await res.json();
     if (json.version) syncVersion = json.version;
     cloudSyncStatus = json.message || '🟢 Live synced with MongoDB Atlas';
@@ -944,7 +1022,7 @@ async function flushCloudSync() {
 
     // Only advance lastCloudState AFTER res.ok, then preserve any newer local edits made while POST was in flight!
     const currentNow = getSharedPayload();
-    const newerLocalOps = computeDeltaOps(sentState, currentNow);
+    const newerLocalOps = sanitizeClientOpsForActor(computeDeltaOps(sentState, currentNow), sentState, actorAtSync);
     if (json.data && json.data.roster) {
       const serverBase = {};
       SHARED_KEYS.forEach(k => {
@@ -993,17 +1071,23 @@ function flushPendingRender() {
 }
 
 async function syncFromCloud(isInitial = false) {
-  if (isPolling) return;
+  if (isPolling && !isInitial) return;
   isPolling = true;
+  const actorAtPoll = appState.currentUser;
+  const seqAtPoll = userSwitchSeq;
   try {
     const qs = (!isInitial && syncVersion > 0) ? `?sinceVersion=${syncVersion}` : '';
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), 10000) : null;
     const res = await fetch('/api/state' + qs, {
-      headers: apiHeaders(false),
+      headers: apiHeaders(false, actorAtPoll),
       signal: controller ? controller.signal : undefined
     });
     if (timer) clearTimeout(timer);
+
+    if (seqAtPoll !== userSwitchSeq || appState.currentUser !== actorAtPoll) {
+      return;
+    }
 
     if (!res.ok) {
       cloudSyncStatus = '🔴 Server error (' + res.status + ')';
@@ -1012,6 +1096,9 @@ async function syncFromCloud(isInitial = false) {
     }
 
     const json = await res.json();
+    if (seqAtPoll !== userSwitchSeq || appState.currentUser !== actorAtPoll) {
+      return;
+    }
     if (json.version) syncVersion = json.version;
     if (json.unchanged) {
       cloudSyncStatus = json.source === 'mongodb' ? '🟢 Live synced with MongoDB Atlas' : '🟡 Local Server';
@@ -1030,12 +1117,16 @@ async function syncFromCloud(isInitial = false) {
 
       if (incomingSnapshot !== lastSyncedSnapshot || isInitial) {
         const localNow = getSharedPayload();
-        const unsentOps = lastCloudState ? computeDeltaOps(lastCloudState, localNow) : {};
+        let unsentOps = lastCloudState ? computeDeltaOps(lastCloudState, localNow) : {};
+        unsentOps = sanitizeClientOpsForActor(unsentOps, incoming, actorAtPoll);
         lastCloudState = clonePayload(incoming);
         lastSyncedSnapshot = incomingSnapshot;
         const merged = Object.keys(unsentOps).length > 0 ? applyClientOps(incoming, unsentOps) : incoming;
         Object.assign(appState, merged);
         localStorage.setItem('brahman_master_v2', JSON.stringify(getSharedPayload()));
+        if (Object.keys(unsentOps).length > 0 && !syncInFlight && !cloudSyncDebounce) {
+          syncToCloud();
+        }
         if (!isUserInteracting()) {
           pendingRender = false;
           renderView();
@@ -1046,9 +1137,12 @@ async function syncFromCloud(isInitial = false) {
     } else if (!json.initialized) {
       const seedRes = await fetch('/api/state', {
         method: 'POST',
-        headers: apiHeaders(true),
+        headers: apiHeaders(true, actorAtPoll),
         body: JSON.stringify({ seedState: getSharedPayload() })
       });
+      if (seqAtPoll !== userSwitchSeq || appState.currentUser !== actorAtPoll) {
+        return;
+      }
       if (seedRes.ok) {
         const seedJson = await seedRes.json();
         if (seedJson.version) syncVersion = seedJson.version;
@@ -2093,7 +2187,6 @@ function reactToMessage(msgId, emoji) {
   }
   m._reactionPatch = { emoji, active };
   saveLocalState();
-  delete m._reactionPatch;
   renderView();
 }
 
@@ -2174,6 +2267,7 @@ function toggleAttendance(meetingId) {
   const idx = m.attendees.indexOf(appState.currentUser);
   if (idx > -1) m.attendees.splice(idx, 1);
   else m.attendees.push(appState.currentUser);
+  m._attendancePatch = true;
   saveLocalState();
   renderView();
 }
@@ -2822,13 +2916,47 @@ function openSwitchUserModal() {
 }
 
 function switchUser(userId) {
+  if (userId === appState.currentUser) {
+    closeModal();
+    return;
+  }
+  const prevUser = appState.currentUser;
+  if (cloudSyncDebounce) {
+    clearTimeout(cloudSyncDebounce);
+    cloudSyncDebounce = null;
+    if (lastCloudState && prevUser) {
+      const pendingOps = sanitizeClientOpsForActor(computeDeltaOps(lastCloudState, getSharedPayload()), lastCloudState, prevUser);
+      if (Object.keys(pendingOps).length > 0) {
+        fetch('/api/state', {
+          method: 'POST',
+          headers: apiHeaders(true, prevUser),
+          body: JSON.stringify({ ops: pendingOps })
+        }).catch(() => {});
+      }
+    }
+  }
+  if (conflictRetryTimer) {
+    clearTimeout(conflictRetryTimer);
+    conflictRetryTimer = null;
+  }
+  conflictRetryCount = 0;
+  userSwitchSeq++;
+
+  if (lastCloudState) {
+    const cleanBase = clonePayload(lastCloudState);
+    cleanBase.directMessages = [];
+    Object.assign(appState, cleanBase);
+  }
+
   appState.currentUser = userId;
   activeChatMode = 'channel';
   activeDmUserId = null;
   activeTrackFilter = null;
+  lastCloudState = clonePayload(getSharedPayload());
   lastSyncedSnapshot = '';
   syncVersion = 0;
   saveLocalPrefs();
+  localStorage.setItem('brahman_master_v2', JSON.stringify(getSharedPayload()));
   closeModal();
   renderView();
   syncFromCloud(true);
