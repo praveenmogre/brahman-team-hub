@@ -137,8 +137,14 @@ test('E2E Chrome & Edge: Chat consecutive sends, Mentor ranks, RBAC UI, Themes, 
     await chrome.send('Page.navigate', { url: baseUrl });
     await new Promise(r => setTimeout(r, 1200));
 
+    // 0. First-visit profile picker modal opens cleanly and closes on navigate
+    const firstVisitModalOpen = await chrome.evalJS(`document.getElementById('modalBackdrop').classList.contains('active')`);
+    assert.equal(firstVisitModalOpen, true, 'First-visit profile picker modal should open on fresh session');
+
     // 1. Client Bug #1 Regression: consecutive chats keep #chatInput visible & focused
     await chrome.evalJS(`navigate('chat')`);
+    const modalClosedOnNav = await chrome.evalJS(`!document.getElementById('modalBackdrop').classList.contains('active')`);
+    assert.equal(modalClosedOnNav, true, 'Navigating must close open modal');
     for (let i = 1; i <= 5; i++) {
       await chrome.evalJS(`
         document.getElementById('chatInput').value = 'E2E message ${i}';
@@ -227,6 +233,29 @@ test('E2E Chrome & Edge: Chat consecutive sends, Mentor ranks, RBAC UI, Themes, 
     await chrome.evalJS(`navigate('chat')`);
     const sidebarClosedOnNav = await chrome.evalJS(`!document.getElementById('sidebar').classList.contains('open')`);
     assert.equal(sidebarClosedOnNav, true);
+
+    // 6b. Open-keyboard mobile viewport (360x380): chatInput and Send stay inside viewport, and openDirectChat('jessica') works
+    await chrome.send('Emulation.setDeviceMetricsOverride', { width: 360, height: 380, deviceScaleFactor: 2, mobile: true });
+    await new Promise(r => setTimeout(r, 150));
+    const kbChatCheck = await chrome.evalJS(`(() => {
+      const inp = document.getElementById('chatInput').getBoundingClientRect();
+      const sendBtn = document.querySelector('.chat-main form button[type="submit"]').getBoundingClientRect();
+      return {
+        inpBottom: inp.bottom,
+        sendRight: sendBtn.right,
+        sendBottom: sendBtn.bottom,
+        innerHeight: window.innerHeight,
+        innerWidth: window.innerWidth
+      };
+    })()`);
+    assert.ok(kbChatCheck.inpBottom <= kbChatCheck.innerHeight + 1, `Mobile keyboard chatInput overflow: ${kbChatCheck.inpBottom} > ${kbChatCheck.innerHeight}`);
+    assert.ok(kbChatCheck.sendBottom <= kbChatCheck.innerHeight + 1, `Mobile keyboard Send button overflow: ${kbChatCheck.sendBottom} > ${kbChatCheck.innerHeight}`);
+    assert.ok(kbChatCheck.sendRight <= kbChatCheck.innerWidth + 1, `Mobile Send button horizontal overflow: ${kbChatCheck.sendRight} > ${kbChatCheck.innerWidth}`);
+
+    await chrome.evalJS(`switchUser('vineet'); navigate('team'); openDirectChat('jessica');`);
+    await new Promise(r => setTimeout(r, 150));
+    const dmHeader = await chrome.evalJS(`document.querySelector('.chat-main b')?.textContent || ''`);
+    assert.ok(dmHeader.includes('Jessica Mam'), `Expected DM chat with Jessica Mam, got: ${dmHeader}`);
 
     // 7. Offline simulation via CDP -> shows Offline status in topbar without crashing
     await chrome.send('Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 });

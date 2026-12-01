@@ -354,9 +354,10 @@
     .chat-layout {
       display: grid;
       grid-template-columns: 240px 1fr;
+      grid-template-rows: minmax(0, 1fr);
       height: calc(100vh - 130px);
       height: calc(100dvh - 130px);
-      min-height: 360px;
+      min-height: 220px;
       background: var(--bg-surface);
       border: 1px solid var(--border);
       border-radius: var(--radius-md);
@@ -451,6 +452,14 @@
       .sidebar { display: none; position: fixed; inset: 0 auto 0 0; }
       .sidebar.open { display: flex; box-shadow: 10px 0 40px rgba(0, 0, 0, 0.7); }
       .kanban-grid { grid-template-columns: 1fr; }
+      .topbar { height: 58px; padding: 0 12px; }
+      .page-title { font-size: 15px; max-width: 135px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .topbar-right { gap: 6px; }
+      .user-pill { padding: 4px 8px; gap: 6px; font-size: 12px; }
+      .role-tag, #syncStatusPill { display: none; }
+      .content-area { padding: 12px; }
+      .chat-layout { height: calc(100vh - 84px); height: calc(100dvh - 84px); min-height: 200px; }
+      .input-field { font-size: 16px; }
     }
   </style>
 </head>
@@ -504,6 +513,7 @@
 
       <div class="topbar-right">
         <span id="syncStatusPill" class="badge badge-tag" style="font-size:10px; text-transform:none;" title="Cloud sync status">⏳ Connecting...</span>
+        <button class="btn btn-sm" onclick="navigate('chat')" aria-label="Open Team Chat" title="Team Chat">💬</button>
         <!-- Notification Dropdown -->
         <button class="btn btn-sm" id="notifBellBtn" onclick="toggleNotifications()" aria-label="Toggle notifications" style="position:relative;">
           🔔 <span id="notifBadge" class="badge badge-high" style="position:absolute; top:-4px; right:-4px; font-size:9px; padding:2px 5px;">0</span>
@@ -1123,6 +1133,7 @@ function navigate(tab) {
   appState.activeTab = tab;
   saveLocalPrefs();
   document.getElementById('sidebar')?.classList.remove('open');
+  document.getElementById('modalBackdrop')?.classList.remove('active');
   document.querySelectorAll('.nav-item').forEach(btn => {
     btn.classList.toggle('active', btn.getAttribute('onclick')?.includes(tab));
   });
@@ -1247,8 +1258,9 @@ function viewDashboard() {
             <h2 style="font-size:24px; font-weight:800; margin-bottom:6px;">Greetings, ${me().name}! 🚀</h2>
             <p style="color:var(--text-muted); font-size:14px;">NASA Challenge Subsystems are active. Check your individual TrackSheet and upcoming deadlines.</p>
           </div>
-          <div style="display:flex; gap:10px;">
+          <div style="display:flex; gap:10px; flex-wrap:wrap;">
             <button class="btn btn-primary" onclick="navigate('tracksheet')">🧭 View TrackSheet</button>
+            <button class="btn" onclick="navigate('chat')">💬 Team Chat</button>
             <button class="btn" onclick="openCreateTaskModal()">+ Add Task</button>
           </div>
         </div>
@@ -2538,9 +2550,9 @@ function viewTeam() {
                 </div>
               </div>
               <p style="color:var(--text-muted); font-size:12px;">${safe(u.bio || 'Subsystem Specialist')}</p>
-              <div style="display:flex; justify-content:space-between; font-size:11px; color:var(--text-dim); border-top:1px solid var(--border); padding-top:8px;">
-                <span>Active Tasks: ${assignedCount}</span>
-                <span style="color:var(--accent);">${u.xp || 0} XP</span>
+              <div style="display:flex; justify-content:space-between; align-items:center; font-size:11px; color:var(--text-dim); border-top:1px solid var(--border); padding-top:8px;">
+                <span>Active Tasks: ${assignedCount} · <b style="color:var(--accent);">${u.xp || 0} XP</b></span>
+                ${u.id !== appState.currentUser ? `<button class="btn btn-sm btn-primary" onclick="openDirectChat('${safe(u.id)}')">💬 Message</button>` : '<span class="badge badge-low">You</span>'}
               </div>
             </div>
           `;
@@ -2548,6 +2560,12 @@ function viewTeam() {
       </div>
     </div>
   `;
+}
+
+function openDirectChat(userId) {
+  activeChatMode = 'dm';
+  activeDmUserId = userId;
+  navigate('chat');
 }
 
 /* ==========================================================================
@@ -3490,10 +3508,12 @@ document.addEventListener('visibilitychange', () => {
 });
 
 async function boot() {
+  const isFirstVisit = !localStorage.getItem('brahman_local_prefs');
   loadLocalState();
   document.documentElement.setAttribute('data-theme', appState.theme.mode || 'dark');
   initFirebaseFromStorage();
   renderView();
+  if (isFirstVisit) openSwitchUserModal();
   initialSyncPromise = syncFromCloud(true);
   await initialSyncPromise;
   initialSyncPromise = null;
